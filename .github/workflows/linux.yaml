@@ -485,10 +485,12 @@ jobs:
           mkdir evidence
           test "$(dpkg --print-architecture)" = "$DEB_ARCH"
           test "$(dpkg-deb -f "artifact/$DEB_NAME" Architecture)" = "$DEB_ARCH"
+          dpkg-deb -f "artifact/$DEB_NAME" Depends | grep -Eq '(^|, )zenity( \([^)]+\))?(,|$)'
           apt-get install -y \
             "$PWD/artifact/$DEB_NAME" \
             2>&1 | tee evidence/install.log
           test "$(dpkg-query -W -f='${db:Status-Status}' appflowy)" = installed
+          command -v zenity
           python3 tools/linux_package.py audit /usr/lib/AppFlowy --architecture "$DEB_ARCH"
           xvfb-run -a python3 tools/linux_smoke.py \
             --log evidence/smoke.log /usr/bin/AppFlowy

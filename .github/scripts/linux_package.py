@@ -142,12 +142,15 @@ def debian_dependencies(bundle: Path) -> str:
         if len(matches) != 1:
             raise ValueError(f"No unambiguous Debian dependencies generated:\n{output}")
         clauses = matches[0].split(", ")
-        # dlopen and desktop integration requirements are not necessarily
-        # visible in ELF NEEDED entries.
-        dynamic = ("libnotify4", "libkeybinder-3.0-0", "libgles2",
-                   "libgstreamer1.0-0", "libgstreamer-plugins-base1.0-0")
+        # ELF NEEDED entries omit libraries loaded at runtime and the Zenity
+        # executable used by the Linux folder chooser for workspace backups.
+        runtime_packages = (
+            "libnotify4", "libkeybinder-3.0-0", "libgles2",
+            "libgstreamer1.0-0", "libgstreamer-plugins-base1.0-0", "zenity",
+        )
         present = {clause.split()[0] for clause in clauses}
-        return ", ".join(sorted(clauses + [name for name in dynamic if name not in present]))
+        clauses.extend(name for name in runtime_packages if name not in present)
+        return ", ".join(sorted(clauses))
 
 
 def main():
