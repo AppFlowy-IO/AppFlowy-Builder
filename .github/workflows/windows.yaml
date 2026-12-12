@@ -111,6 +111,22 @@ jobs:
           path: desktop-update.json
           if-no-files-found: error
 
+      - name: Use the Flutter version pinned by the Desktop source being built
+        # Desktop pins Flutter in appflowy_flutter/.fvmrc; revisions without
+        # the pin keep the workflow default.
+        shell: bash
+        run: |
+          pin=frontend/appflowy_flutter/.fvmrc
+          if [[ -f "$pin" ]]; then
+            version=$(jq -er '.flutter' "$pin" | tr -d '\r')
+            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "$pin must pin an exact Flutter release, not '$version'" >&2
+              exit 1
+            fi
+            echo "FLUTTER_VERSION=$version" >> "$GITHUB_ENV"
+            echo "Using Flutter $version from $pin"
+          fi
+
       - name: Install flutter
         uses: subosito/flutter-action@v2
         with:
