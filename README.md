@@ -181,9 +181,9 @@ the Linux legacy notification.
    this staging check.
 3. **Verify staged upgrade** checks every selected XML filename and matches the
    installer digest to the successful upgrade evidence. The run saves the XML
-   artifacts and a JSON record of their SHA-256 hashes. On a normal run Builder
-   then advances its release version default. `testOnly=true` also accepts drafts
-   and skips the defaults commit.
+   artifacts and a JSON record of their SHA-256 hashes. `testOnly=true` also
+   accepts drafts. Staging keeps the reviewed Builder commit unchanged.
+   Each future build receives its version from the private release manifest.
 4. After the run succeeds, copy its XML artifacts unchanged to the same GitHub
    release. Run **Verify published desktop update** with the successful staging
    run ID. This read-only workflow checks the tagged and latest public URLs

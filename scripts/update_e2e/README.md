@@ -45,9 +45,9 @@ gh workflow run auto_update.yaml --repo AppFlowy-IO/AppFlowy-Builder \
 
 Use `platform=macos` or `platform=windows` to test one platform. The release must
 already contain the final signed/notarized packages. Existing Builder signing
-secrets are used; no new secrets or test channel are required. `testOnly` allows
-drafts and skips the version-config commit. It uploads test evidence and feed
-artifacts; it does not publish a release or upload assets to a release.
+secrets are reused. `testOnly` also permits draft installers. Staging uploads
+test evidence and feed artifacts. It leaves release assets, publication status
+and the reviewed Builder revision unchanged.
 
 The candidate gate installs the real previous stable release. It serves the
 generated feed on loopback with the enclosure URL routed to the identical signed

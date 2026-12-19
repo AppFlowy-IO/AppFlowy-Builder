@@ -36,7 +36,7 @@ on:
         required: false
         type: string
       testOnly:
-        description: "Test draft or published installers and skip updating Builder version defaults"
+        description: "Allow draft installers when staging update evidence"
         required: false
         type: boolean
         default: false
@@ -364,53 +364,3 @@ jobs:
           name: staged-desktop-update-${{ github.run_attempt }}
           path: staged-desktop-update.json
           if-no-files-found: error
-
-  update-release-version:
-    runs-on: ubuntu-latest
-    needs: [resolve, staged-upgrade]
-    if: always() && !cancelled() && !inputs.testOnly && needs.staged-upgrade.result == 'success'
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.BUILDER_GITHUB_TOKEN }}
-
-      - name: Update release.yml with new version
-        run: |
-          VERSION="${{ needs.resolve.outputs.tag }}"
-          echo "Updating release.yml with version: $VERSION"
-
-          # Update run-name default version (line 2)
-          sed -i "s/github.event.inputs.version || '[^']*'/github.event.inputs.version || '$VERSION'/" .github/workflows/release.yml
-
-          # Update version input default (line 15)
-          sed -i "/description: \"Release version/,/default:/ s/default: \"[^\"]*\"/default: \"$VERSION\"/" .github/workflows/release.yml
-
-          # Update scheduled build VERSION (line 103)
-          sed -i "s/VERSION=\"[0-9][0-9.]*\"/VERSION=\"$VERSION\"/" .github/workflows/release.yml
-
-          echo "Updated release.yml"
-          echo "Showing changes:"
-          git diff .github/workflows/release.yml
-
-      - name: Commit and push changes
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add .github/workflows/release.yml
-          if git diff --staged --quiet; then
-            echo "No changes to commit"
-          else
-            git commit -m "chore: update version to ${{ needs.resolve.outputs.tag }}"
-            for i in 1 2 3 4 5; do
-              if git push; then
-                echo "✅ Push succeeded on attempt $i"
-                exit 0
-              fi
-              echo "⚠️ Push failed on attempt $i, rebasing on latest main and retrying..."
-              git pull --rebase origin main
-              sleep $((i * 3))
-            done
-            echo "❌ Push failed after 5 attempts"
-            exit 1
-          fi

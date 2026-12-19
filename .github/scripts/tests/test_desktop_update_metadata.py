@@ -40,6 +40,29 @@ class ReleaseChecks(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 release.check_plan({**self.plan, **change})
 
+    def test_only_the_verified_plan_sets_release_versions(self):
+        workflows = SCRIPTS.parent / "workflows"
+        release_flow = yaml.safe_load((workflows / "release.yml").read_text())
+        self.assertEqual(set(release_flow[True]["workflow_dispatch"]["inputs"]), {"manifest"})
+        staging = (workflows / "auto_update.yaml").read_text()
+        self.assertIn("ALLOW_DRAFT: ${{ inputs.testOnly }}", staging)
+        self.assertNotIn("git push", staging)
+        self.assertNotIn(".github/workflows/release.yml", staging)
+        with patch.object(release.time, "time", return_value=1800000123):
+            plan = dict(self.plan, bundles={"android-arm64": "e" * 64}, update=None)
+            out = io.StringIO()
+            release.publish_plan(plan, out)
+            fields = dict(line.split("=", 1) for line in out.getvalue().splitlines())
+        self.assertEqual(fields["version"], "0.16.0")
+        self.assertEqual(fields["build_number"], "1800000123")
+
+    def test_builder_checks_do_not_run_on_merge_or_branch_push(self):
+        for path in (SCRIPTS.parent / "workflows").glob("test-*.yml"):
+            with self.subTest(workflow=path.name):
+                triggers = yaml.safe_load(path.read_text())[True]
+                self.assertIn("pull_request", triggers)
+                self.assertNotIn("push", triggers)
+
     def test_mobile_only_has_no_update_manifest(self):
         mobile = dict(self.plan, update=None, bundles={"android-arm64": "e" * 64})
         release.check_plan(mobile)
