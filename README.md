@@ -1,10 +1,32 @@
 # AppFlowy Builder
 
-AppFlowy Builder is a tool designed to streamline the process of building and deploying AppFlowy applications across multiple platforms. This document outlines the necessary steps and requirements to use this tool effectively.
+Release jobs build Flutter from a verified project prepared on private hosts.
+Each platform receives the Dart sources, generated bindings, runtime assets and
+the native binaries for its target. The controller collects a single revision
+and sends the platform digests in a one-use release manifest. Builder never
+needs access to the private source repository.
 
-## Getting Started
+## Release inputs
 
-Before you begin, ensure you have the required secrets set in your repository settings. These secrets are essential for the workflows to operate correctly. For guidance on creating secrets, see [GitHub's documentation on using secrets in GitHub Actions](https://docs.github.com/en/actions/security-guides/using-secrets-in-github-actions).
+The private controller dispatches `release.yml` with a manifest SHA-256.
+Only the original, pinned workflow run may claim the manifest or a project.
+Use `BUILDER_TS_CLIENT_ID`, `BUILDER_TS_AUDIENCE` and `BUILDER_BUNDLE_ORIGIN`
+as Actions variables. Scope the federated identity to this repository, the
+reviewed main commit and the release workflow. Connect with `tag:builder`
+and grant it only HTTPS to the private delivery service. Each runner validates
+the input and disconnects before running Flutter. A failed transfer requires
+a fresh dispatch. Automatic retries and standalone source builds are disabled.
+
+The platform jobs expect `FIREBASE_OPTIONS_DART_BASE64` and
+`BUILDER_CLIENT_DEFINES_JSON`. The latter contains the string values for
+`UNSPLASH_ACCESS_KEY_A`, `UNSPLASH_ACCESS_KEY_B`, `UNSPLASH_SECRET_KEY_A`,
+`UNSPLASH_SECRET_KEY_B`, `DRIVE_PICKER_APP_ID` and
+`DRIVE_PICKER_DEVELOPER_KEY`. Only the last value may be empty. Use only
+client configuration approved for embedding in a shipped application.
+Android also needs `ANDROID_GOOGLE_SERVICES_JSON_BASE64` and iOS needs
+`IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64`. Keep signing material separate.
+The job checks the application payload before upload. Compiled libraries
+can still contain strings and linker symbols.
 
 ### Requirements for iOS
 
@@ -13,6 +35,8 @@ To build for iOS, set the following secrets in your repository:
 - `IOS_CERTIFICATE_BASE64`
 - `IOS_KEYCHAIN_PASSWORD`
 - `IOS_PROVISION_PROFILE_BASE64`
+- `IOS_WIDGET_PROVISION_PROFILE_BASE64`
+- `IOS_SHARE_PROVISION_PROFILE_BASE64`
 - `P12_PASSWORD`
 
 For instructions on creating these secrets, refer to [GitHub's guide on deploying Xcode applications](https://docs.github.com/en/actions/deployment/deploying-xcode-applications/installing-an-apple-certificate-on-macos-runners-for-xcode-development).
@@ -21,7 +45,7 @@ For instructions on creating these secrets, refer to [GitHub's guide on deployin
 
 To build for Android, set the following secrets:
 
-- `ANDROID_UPLOAD_KEYSTORE`
+- `ANDROID_UPLOAD_KEYSTORE_BASE64`
 - `ANDROID_UPLOAD_KEYSTORE_KEY_PASSWORD`
 - `ANDROID_UPLOAD_KEYSTORE_STORE_PASSWORD`
 
@@ -32,11 +56,9 @@ For instructions on creating these secrets, see [Flutter's deployment guide for 
 Every macOS build produces universal, Apple silicon (ARM64), and Intel (x86_64)
 packages as `AppFlowy-<version>-macos-<architecture>.dmg` and `.zip` assets,
 where `<architecture>` is `universal`, `arm64`, or `x86_64`. Each package
-contains `AppFlowy.app`. The source repository's universal build script builds
-both Rust targets once, then Builder thins the app for each architecture before
-signing and notarizing all three packages. The release workflow's `macos_arch`
-input and the standalone workflow's `arch` input default to `All`. Flutter and
-Rust build caching are disabled; Rust release compiler settings are unchanged.
+contains `AppFlowy.app`. A private Xcode host supplies universal static
+archives for macOS. Builder produces one universal app, then thins it
+for each architecture before signing and notarizing all three packages.
 Auto-update generates separate ARM64 and x86_64 appcasts. As before the
 ARM64-only change, the ARM64 appcast points to the universal DMG and the x86_64
 appcast points to the x86_64 DMG.
@@ -78,14 +100,8 @@ Each architecture also produces an RPM. The x86_64 tarball keeps its existing
 name for release consumers. Linux ARM64 artifacts are suitable for ARM Ubuntu;
 macOS ARM64 artifacts are a different operating-system build.
 
-The pinned Flutter release has no Linux ARM64 SDK archive, so the ARM job
-bootstraps Flutter from the same upstream release tag. It also installs the
-pinned cargo-make version from source because the download action only supplies
-x86_64 executables on Linux.
-
-ARM64 Rust release builds use ThinLTO and 16 code generation units to reduce
-peak compiler memory on the standard runner. Optimization level 3 is retained.
-
+The ARM job bootstraps Flutter from the same upstream release tag.
+Both architectures receive their own private production libraries.
 Release upload waits for both builds, native Debian installation on Ubuntu
 22.04/24.04/26.04 for each architecture, and native tarball/AppImage startup
 on Ubuntu 24.04. RPM conversion and architecture metadata are checked; RPM
@@ -96,24 +112,11 @@ See [Linux packaging checks](.github/scripts/tests/README.md) for local checks.
 
 ### Desktop update metadata
 
-Every desktop build generates `desktop-update.json` from the checked-out
-Desktop repository's `frontend/scripts/tool/generate_desktop_update_manifest.py`.
-The generator reads the same compatibility table compiled into Desktop; Builder
-does not maintain a separate minimum server version.
-
-The main build workflow resolves the requested Desktop branch to one commit and
-uses that SHA for every platform. It records the SHA in the Builder release
-notes, uploads the JSON as an Actions artifact named `desktop-update.json`, and
-attaches the file to that Builder release. Standalone macOS, Windows, and Linux
-builds also upload the manifest as an Actions artifact. Both standalone Linux
-architectures build from the commit resolved by the metadata preparation job.
-
-Generation runs before desktop compilation and fails if the selected Desktop
-revision lacks the generator or its compatibility policy, the version is not a
-stable `X.Y.Z`, or the version exceeds the policy's reviewed range. Select a
-Desktop revision containing the update feature and review its compatibility
-policy before building a new release. Mobile-only builds skip metadata
-generation.
+The private controller generates `desktop-update.json` from the same
+compatibility policy compiled into the application. Builder accepts the
+release version and minimum server version for that exact source revision,
+attaches the file to its release draft and preserves it as an Actions artifact.
+Mobile-only builds omit it.
 
 When promoting Builder packages to the public `AppFlowy-IO/AppFlowy` release,
 copy this generated file unchanged alongside the installers before publishing
@@ -150,15 +153,15 @@ PDFium and small Inno Setup fixtures, including a missing DLL in each package
 and a DLL that lacks PDFium's exports. Unit tests run with
 `python -m unittest discover -s scripts -p test_verify_windows_pdf.py -v`.
 
-## How to use
+## Starting a release
 
-> [!CAUTION]
-> Remember, all packages are zipped. Ensure to **unzip** them before use.
-
-- Navigate to the `Actions` tab in your repository.
-- Select the workflow you wish to run.
-- Click the `Run workflow` button.
-- Enter the required variables as prompted.
+Run **Prepare private native release** in the private Desktop repository.
+First leave publication disabled to verify the selected inputs. For an actual
+release, enable publication for the reviewed revision. The private controller
+reports the link to Builder. Builder creates a draft and publishes it only
+when all selected platforms pass. Missing prerequisites stop the release.
+Check failed drafts before retrying. The release name includes the version,
+short source SHA, Singapore time and run ID.
 
 ## Desktop auto-update checks
 
@@ -178,9 +181,9 @@ the Linux legacy notification.
    this staging check.
 3. **Verify staged upgrade** checks every selected XML filename and matches the
    installer digest to the successful upgrade evidence. The run saves the XML
-   artifacts and a JSON record of their SHA-256 hashes. On a normal run Builder
-   then advances its release version default. `testOnly=true` also accepts drafts
-   and skips the defaults commit.
+   artifacts and a JSON record of their SHA-256 hashes. `testOnly=true` also
+   accepts drafts. Staging keeps the reviewed Builder commit unchanged.
+   Each future build receives its version from the private release manifest.
 4. After the run succeeds, copy its XML artifacts unchanged to the same GitHub
    release. Run **Verify published desktop update** with the successful staging
    run ID. This read-only workflow checks the tagged and latest public URLs

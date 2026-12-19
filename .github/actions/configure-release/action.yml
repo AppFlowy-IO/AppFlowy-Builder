@@ -1,0 +1,78 @@
+name: Configure release
+description: Install release client settings after the private download completes
+inputs:
+  target:
+    description: Platform in the verified project
+    required: true
+  internal_build:
+    description: Internal (1) or external (0)
+    required: true
+  firebase_options:
+    description: Base64-encoded FlutterFire client options
+    required: true
+  client_defines:
+    description: JSON containing the client build constants
+    required: true
+  google_services:
+    description: Base64-encoded Android JSON or iOS plist
+    required: false
+  sentry_dsn:
+    description: Client Sentry DSN
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Configure the verified Flutter project
+      shell: bash
+      env:
+        RELEASE_TARGET: ${{ inputs.target }}
+        INTERNAL_BUILD: ${{ inputs.internal_build }}
+        FIREBASE_OPTIONS: ${{ inputs.firebase_options }}
+        CLIENT_DEFINES: ${{ inputs.client_defines }}
+        GOOGLE_SERVICES: ${{ inputs.google_services }}
+        SENTRY_DSN: ${{ inputs.sentry_dsn }}
+      run: |
+        python -I -B - <<'PY'
+        import base64
+        import json
+        import os
+        from pathlib import Path
+        import re
+
+        app = Path("frontend/appflowy_flutter")
+        env = os.environ
+        flutter = json.loads((app / ".fvmrc").read_text())["flutter"]
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", flutter):
+            raise SystemExit("Expected an exact Flutter SDK version")
+
+        # Write secrets only to files excluded from the private project and archives.
+        os.umask(0o077)
+        def install(name, setting):
+            data = base64.b64decode("".join(env[setting].split()), validate=True)
+            if not data:
+                raise SystemExit(f"Missing {setting} client configuration")
+            with (app / name).open("xb") as file:
+                file.write(data)
+
+        keys = {"UNSPLASH_ACCESS_KEY_A", "UNSPLASH_ACCESS_KEY_B",
+                "UNSPLASH_SECRET_KEY_A", "UNSPLASH_SECRET_KEY_B",
+                "DRIVE_PICKER_APP_ID", "DRIVE_PICKER_DEVELOPER_KEY"}
+        defines = json.loads(env["CLIENT_DEFINES"])
+        if (not isinstance(defines, dict) or set(defines) != keys
+                or not all(isinstance(v, str) for v in defines.values())
+                # The shipped Drive picker uses the app ID without a developer key.
+                or not all(defines[k] for k in keys - {"DRIVE_PICKER_DEVELOPER_KEY"})
+                or env["INTERNAL_BUILD"] not in ("0", "1")):
+            raise SystemExit("Invalid release client settings")
+        defines.update(SENTRY_DSN=env["SENTRY_DSN"], INTERNAL_BUILD=env["INTERNAL_BUILD"])
+        with (Path(env["RUNNER_TEMP"]) / "client-defines.json").open("x") as file:
+            json.dump(defines, file)
+
+        install("lib/firebase_options.dart", "FIREBASE_OPTIONS")
+        if env["RELEASE_TARGET"] == "android":
+            install("android/app/google-services.json", "GOOGLE_SERVICES")
+        elif env["RELEASE_TARGET"] == "ios":
+            install("ios/Runner/GoogleService-Info.plist", "GOOGLE_SERVICES")
+        with open(env["GITHUB_ENV"], "a") as file:
+            print(f"FLUTTER_VERSION={flutter}", file=file)
+        PY

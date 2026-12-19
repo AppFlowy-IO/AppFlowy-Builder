@@ -6,12 +6,6 @@ on:
       - 'scripts/**'
       - '.github/workflows/test-native-update-e2e.yml'
       - '.github/workflows/auto_update.yaml'
-  push:
-    branches: [main]
-    paths:
-      - 'scripts/**'
-      - '.github/workflows/test-native-update-e2e.yml'
-      - '.github/workflows/auto_update.yaml'
   workflow_dispatch:
 
 permissions:

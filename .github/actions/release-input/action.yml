@@ -1,0 +1,95 @@
+name: Receive verified release input
+description: Download one release input, terminate the private connection and leave no archive
+inputs:
+  target:
+    required: true
+    description: manifest or one release platform
+  bundle:
+    required: true
+    description: Manifest digest or source revision and platform digest
+  version:
+    required: false
+    description: Expected release version
+  internal_build:
+    required: false
+    description: Expected build mode
+outputs:
+  source:
+    description: Validated source
+    value: ${{ steps.claim.outputs.source }}
+  version:
+    description: Validated version
+    value: ${{ steps.claim.outputs.version }}
+  build_number:
+    description: Validated build number
+    value: ${{ steps.claim.outputs.build_number }}
+  internal_build:
+    description: Validated internal build
+    value: ${{ steps.claim.outputs.internal_build }}
+  android_build_type:
+    description: Validated android build type
+    value: ${{ steps.claim.outputs.android_build_type }}
+  android:
+    description: Validated android
+    value: ${{ steps.claim.outputs.android }}
+  ios:
+    description: Validated ios
+    value: ${{ steps.claim.outputs.ios }}
+  linux:
+    description: Validated linux
+    value: ${{ steps.claim.outputs.linux }}
+  windows:
+    description: Validated windows
+    value: ${{ steps.claim.outputs.windows }}
+  macos:
+    description: Validated macos
+    value: ${{ steps.claim.outputs.macos }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      with:
+        python-version: '3.12'
+    - id: connect
+      uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+      with:
+        oauth-client-id: ${{ vars.BUILDER_TS_CLIENT_ID }}
+        audience: ${{ vars.BUILDER_TS_AUDIENCE }}
+        tags: tag:builder
+        args: --shields-up
+        use-cache: false
+        log-mode: quiet
+    - name: Claim the selected input
+      shell: bash
+      id: claim
+      env:
+        BUILDER_BUNDLE_ORIGIN: ${{ vars.BUILDER_BUNDLE_ORIGIN }}
+        RELEASE_TARGET: ${{ inputs.target }}
+        BUNDLE_ID: ${{ inputs.bundle }}
+        RELEASE_VERSION: ${{ inputs.version }}
+        INTERNAL_BUILD: ${{ inputs.internal_build }}
+      run: |
+        set -euo pipefail
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          tailscale set --accept-routes=false
+        else
+          sudo tailscale set --accept-routes=false
+        fi
+        if [[ "$RUNNER_OS" == macOS ]]; then
+          bash .github/scripts/builder_macos_dns.sh split
+        fi
+        python -I -B .github/scripts/release_input.py
+    - name: Disconnect before running project code
+      if: always() && steps.connect.outcome == 'success'
+      shell: bash
+      run: |
+        status=0
+        if [[ "$RUNNER_OS" == macOS ]]; then
+          bash .github/scripts/builder_macos_dns.sh cleanup || status=$?
+        fi
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          tailscale logout || status=$?
+        else
+          sudo tailscale logout || status=$?
+        fi
+        exit "$status"

@@ -1,44 +1,9 @@
 name: Build AppFlowy macOS
-run-name: Build ${{ github.event.inputs.branch }}/${{ github.event.inputs.build_name }} - ${{ github.event.inputs.internal_build }}
-
 on:
-  workflow_dispatch:
-    inputs:
-      repo:
-        description: "Repo"
-        required: true
-        default: "AppFlowy-IO/AppFlowy-Premium"
-      branch:
-        description: "Branch"
-        required: true
-        default: "main"
-      build_name:
-        description: "Build Version (it should match the version in pubspec.yaml)"
-        required: true
-        default: "0.16.0"
-      arch:
-        type: choice
-        description: "Build Architecture (ARM64, x86_64, and universal)"
-        required: true
-        default: "All"
-        options:
-          - All
-      internal_build:
-        type: choice
-        description: "Internal Build Type (1 for internal, 0 for external)"
-        required: true
-        default: "1"
-        options:
-          - "0"
-          - "1"
   workflow_call:
     inputs:
-      repo:
-        description: "Repo"
-        required: true
-        type: string
-      branch:
-        description: "Branch"
+      bundle:
+        description: Private release input identifier
         required: true
         type: string
       build_name:
@@ -58,12 +23,32 @@ on:
         description: "Upload URL for release assets"
         required: false
         type: string
-
-env:
-  FLUTTER_VERSION: "3.41.9"
+    secrets:
+      BUILDER_CLIENT_DEFINES_JSON:
+        required: true
+      FIREBASE_OPTIONS_DART_BASE64:
+        required: true
+      MACOS_CERTIFICATE_BASE64:
+        required: false
+      MACOS_CODESIGN_ID:
+        required: false
+      MACOS_NOTARY_PWD:
+        required: false
+      MACOS_NOTARY_USER:
+        required: false
+      MACOS_TEAM_ID:
+        required: false
+      P12_PASSWORD:
+        required: false
+      SENTRY_DSN:
+        required: false
 
 jobs:
   universal:
+    name: macos-universal
+    permissions:
+      contents: write
+      id-token: write
     runs-on: macos-latest
 
     if: ${{ inputs.arch == 'All' || inputs.arch == 'universal' }}
@@ -75,103 +60,53 @@ jobs:
       MACOS_ENTITLEMENTS_PATH: frontend/appflowy_flutter/macos/Runner/Release.entitlements
 
     steps:
-      - name: Checkout source code
-        uses: actions/checkout@v4
+      - name: Check out Builder
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ${{ inputs.repo }}
-          ref: ${{ inputs.branch }}
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
 
-      - name: Checkout packaging tools
-        uses: actions/checkout@v4
+      - name: Verify prebuilt release input
+        uses: ./.github/actions/release-input
         with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.sha }}
-          path: .builder
+          target: macos-universal
+          bundle: ${{ inputs.bundle }}
+          version: ${{ inputs.build_name }}
+          internal_build: ${{ inputs.internal_build }}
 
-      - name: Install Python
-        uses: actions/setup-python@v5
+      - name: Configure release
+        uses: ./.github/actions/configure-release
         with:
-          python-version: "3.11"
-
-      - name: Generate desktop update manifest
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ inputs.build_name }}
-        run: |
-          set -euo pipefail
-          generator=frontend/scripts/tool/generate_desktop_update_manifest.py
-          if [ ! -f "$generator" ]; then
-            echo "::error::Desktop source does not contain $generator. Build a revision with desktop update manifest support."
-            exit 1
-          fi
-          python "$generator" --version "$RELEASE_VERSION" --output desktop-update.json
-
-      - name: Upload desktop update manifest
-        if: inputs.upload_url == ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: desktop-update.json
-          path: desktop-update.json
-          if-no-files-found: error
-
-      - name: Use the Flutter version pinned by the Desktop source being built
-        # Desktop pins Flutter in appflowy_flutter/.fvmrc; revisions without
-        # the pin keep the workflow default.
-        shell: bash
-        run: |
-          pin=frontend/appflowy_flutter/.fvmrc
-          if [[ -f "$pin" ]]; then
-            version=$(jq -er '.flutter' "$pin" | tr -d '\r')
-            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "$pin must pin an exact Flutter release, not '$version'" >&2
-              exit 1
-            fi
-            echo "FLUTTER_VERSION=$version" >> "$GITHUB_ENV"
-            echo "Using Flutter $version from $pin"
-          fi
+          target: macos
+          internal_build: ${{ inputs.internal_build }}
+          firebase_options: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
+          client_defines: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
+          sentry_dsn: ${{ secrets.SENTRY_DSN }}
 
       - name: Install Flutter
         uses: subosito/flutter-action@v2
         with:
-          channel: "stable"
+          channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.92.0
-        with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
-          components: rustfmt
-
-      - name: Install build tools
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-make@0.37.18, duckscript_cli
-
-      - name: Install prerequisites
-        working-directory: frontend
-        run: cargo make appflowy-flutter-deps-tools
-
-      - name: Generate env file
-        working-directory: frontend/appflowy_flutter
-        run: |
-          echo "INTERNAL_BUILD=${{ inputs.internal_build }}" >> .env
-          echo "SENTRY_DSN=${{ secrets.SENTRY_DSN }}" >> .env
-
-      - name: Configure Git credentials for Cargo
-        run: |
-          git config --global credential.helper store
-          echo "https://${{ secrets.ADMIN_GITHUB_TOKEN }}:x-oauth-basic@github.com" > ~/.git-credentials
+          cache: false
 
       - name: Build AppFlowy (Universal)
-        working-directory: frontend
+        working-directory: frontend/appflowy_flutter
         run: |
-          echo "🔧 Building AppFlowy for ARM64 and x86_64"
-          echo "Runner architecture: $(uname -m)"
-          rustup target list --installed
-
+          set -euo pipefail
           flutter config --enable-macos-desktop
-          bash -e -o pipefail scripts/flutter_release_build/build_universal_package_for_macos.sh "$BUILD_VERSION"
+          flutter pub get --enforce-lockfile
+          flutter build macos --release --no-pub --build-name="$BUILD_VERSION" \
+            --dart-define-from-file="$RUNNER_TEMP/client-defines.json" >"$RUNNER_TEMP/flutter-build.log" 2>&1 || {
+            echo "::error::Flutter macos release compilation failed"
+            exit 1
+          }
+          output="$GITHUB_WORKSPACE/$MACOS_APP_RELEASE_PATH"
+          mkdir -p "$output"
+          cp -R build/macos/Build/Products/Release/AppFlowy.app "$output/"
+
+      - name: Check release payload
+        run: |
+          python -I -B .github/scripts/verify_release_payload.py --directory "$MACOS_APP_RELEASE_PATH/AppFlowy.app"
 
       - name: Verify universal app
         run: |
@@ -190,7 +125,7 @@ jobs:
           mv "$MACOS_APP_RELEASE_PATH/AppFlowy.app" "$MACOS_APP_RELEASE_PATH/universal/AppFlowy.app"
           for arch in arm64 x86_64; do
             mkdir -p "$MACOS_APP_RELEASE_PATH/$arch"
-            bash .builder/.github/scripts/thin_app.sh \
+            bash .github/scripts/thin_app.sh \
               "$MACOS_APP_RELEASE_PATH/universal/AppFlowy.app" \
               "$arch" "$MACOS_APP_RELEASE_PATH/$arch/AppFlowy.app"
           done
@@ -199,24 +134,30 @@ jobs:
         run: |
           set -euo pipefail
           for arch in universal arm64 x86_64; do
-            python .builder/scripts/verify_native_update.py macos-bundle \
+            python scripts/verify_native_update.py macos-bundle \
               --bundle "$MACOS_APP_RELEASE_PATH/$arch/AppFlowy.app" \
               --version "$BUILD_VERSION"
           done
 
       - name: Codesign AppFlowy
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          PASSWORD: ${{ secrets.P12_PASSWORD }}
+          CODESIGN_ID: ${{ secrets.MACOS_CODESIGN_ID }}
         run: |
-          if [ -z "${{ secrets.MACOS_CERTIFICATE_BASE64 }}" ]; then
+          if [ -z "$CERTIFICATE" ]; then
             echo "⚠️ Skipping code signing - MACOS_CERTIFICATE_BASE64 not set"
             exit 0
           fi
 
           echo "✍️ Code signing AppFlowy app..."
-          echo ${{ secrets.MACOS_CERTIFICATE_BASE64 }} | base64 --decode > certificate.p12
+          umask 077
+          printf '%s' "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
           security create-keychain -p action build.keychain
           security default-keychain -s build.keychain
           security unlock-keychain -p action build.keychain
-          security import certificate.p12 -k build.keychain -P ${{ secrets.P12_PASSWORD }} -T /usr/bin/codesign
+          security import "$RUNNER_TEMP/certificate.p12" -k build.keychain -P "$PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/certificate.p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k action build.keychain
 
           for arch in universal arm64 x86_64; do
@@ -228,7 +169,7 @@ jobs:
               --timestamp \
               --deep \
               --entitlements "$MACOS_ENTITLEMENTS_PATH" \
-              --sign "${{ secrets.MACOS_CODESIGN_ID }}" \
+              --sign "$CODESIGN_ID" \
               "$app" \
               -v
             /usr/bin/codesign --verify --strict --deep -v "$app"
@@ -264,21 +205,18 @@ jobs:
           done
           echo "✅ Universal, ARM64, and x86_64 DMGs created"
 
-      - name: Check notarization secrets
-        id: secret-check
-        shell: bash
-        run: |
-          if [ -n "${{ secrets.MACOS_NOTARY_USER }}" ] && \
-             [ -n "${{ secrets.MACOS_TEAM_ID }}" ] && \
-             [ -n "${{ secrets.MACOS_NOTARY_PWD }}" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Notarize macOS DMGs
-        if: ${{ steps.secret-check.outputs.available == 'true' }}
+        id: notarize
+        env:
+          USERNAME: ${{ secrets.MACOS_NOTARY_USER }}
+          TEAM: ${{ secrets.MACOS_TEAM_ID }}
+          PASSWORD: ${{ secrets.MACOS_NOTARY_PWD }}
         run: |
+          if [[ -z "$USERNAME" || -z "$TEAM" || -z "$PASSWORD" ]]; then
+            echo "No macOS notarization credentials configured"
+            exit 0
+          fi
+          echo "available=true" >> "$GITHUB_OUTPUT"
           MAX_RETRIES=3
           for arch in universal arm64 x86_64; do
             dmg="$MACOS_APP_RELEASE_PATH/$MACOS_ASSET_PREFIX-$arch.dmg"
@@ -286,9 +224,9 @@ jobs:
               echo "📝 $arch notarization attempt $attempt/$MAX_RETRIES..."
               if xcrun notarytool submit \
                 "$dmg" \
-                --apple-id "${{ secrets.MACOS_NOTARY_USER }}" \
-                --team-id "${{ secrets.MACOS_TEAM_ID }}" \
-                --password "${{ secrets.MACOS_NOTARY_PWD }}" \
+                --apple-id "$USERNAME" \
+                --team-id "$TEAM" \
+                --password "$PASSWORD" \
                 --output-format json \
                 --wait; then
                 xcrun stapler staple "$dmg"
@@ -305,7 +243,7 @@ jobs:
           done
 
       - name: Verify macOS DMGs
-        if: ${{ steps.secret-check.outputs.available == 'true' }}
+        if: ${{ steps.notarize.outputs.available == 'true' }}
         run: |
           for arch in universal arm64 x86_64; do
             xcrun stapler validate "$MACOS_APP_RELEASE_PATH/$MACOS_ASSET_PREFIX-$arch.dmg"

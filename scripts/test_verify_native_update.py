@@ -85,7 +85,7 @@ class BundleTests(unittest.TestCase):
                     if s.get("name") == "Verify macOS update compatibility")
         with tempfile.TemporaryDirectory(prefix="update check with spaces ") as directory:
             root = Path(directory)
-            shutil.copytree(ROOT / "scripts", root / ".builder/scripts")
+            shutil.copytree(ROOT / "scripts", root / "scripts")
             release = root / "release packages"
             architectures = ("universal", "arm64", "x86_64")
             for arch in architectures:

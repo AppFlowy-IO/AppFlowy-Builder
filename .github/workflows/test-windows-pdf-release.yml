@@ -8,14 +8,6 @@ on:
       - 'scripts/windows_pdf_release_test.py'
       - '.github/workflows/windows.yaml'
       - '.github/workflows/test-windows-pdf-release.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'scripts/verify_windows_pdf.py'
-      - 'scripts/test_verify_windows_pdf.py'
-      - 'scripts/windows_pdf_release_test.py'
-      - '.github/workflows/windows.yaml'
-      - '.github/workflows/test-windows-pdf-release.yml'
   workflow_dispatch:
 
 permissions:
