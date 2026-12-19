@@ -1,522 +1,196 @@
 name: Build AppFlowy Application
-run-name: Build ${{ github.event.inputs.branch || 'main' }}/${{ github.event.inputs.version || '0.15.3' }} - ${{ github.event.inputs.internal_build || '1' }}
+run-name: Build prepared release ${{ inputs.manifest }}
 
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: "Release version (e.g., 0.10.7)"
-        required: true
+      manifest:
+        description: SHA-256 from the private release controller
         type: string
-        default: "0.15.3"
-      branch:
-        description: "Source branch for build"
         required: true
-        default: "main"
-        type: string
-      platforms:
-        description: "Platforms to build for"
-        required: true
-        type: choice
-        options:
-          - "all"
-          - "android"
-          - "ios"
-          - "macos"
-          - "windows"
-          - "linux"
-          - "mobile" # android + ios
-          - "desktop" # macos + windows + linux
-      android_build_type:
-        description: "Android build type"
-        required: false
-        type: choice
-        default: "both"
-        options:
-          - "both"
-          - "apk"
-          - "appbundle"
-      macos_arch:
-        description: "macOS architecture (ARM64, x86_64, and universal)"
-        required: false
-        type: choice
-        default: "All"
-        options:
-          - "All"
-      internal_build:
-        description: "Internal build (1 for internal, 0 for external)"
-        required: false
-        type: choice
-        default: "1"
-        options:
-          - "0"
-          - "1"
-      upload_to_store:
-        description: "Upload to app stores (not implemented yet)"
-        required: false
-        type: boolean
-        default: false
-      release_notes:
-        description: "Custom release notes (optional)"
-        required: false
-        type: string
-  push:
-    tags:
-      - "*"
 
-env:
-  FLUTTER_VERSION: "3.41.9"
-  RUST_TOOLCHAIN: "1.92.0"
+permissions:
+  contents: write
+  id-token: write
 
 jobs:
   prepare:
+    name: Prepare release
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Builder' && github.run_attempt == 1
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
-      skip_build: ${{ steps.parse_inputs.outputs.skip_build }}
-      version: ${{ steps.parse_inputs.outputs.version }}
-      release_tag: ${{ steps.parse_inputs.outputs.release_tag }}
-      branch_name: ${{ steps.parse_inputs.outputs.branch_name }}
-      source_sha: ${{ steps.source.outputs.sha }}
-      build_number: ${{ steps.parse_inputs.outputs.build_number }}
-      platforms: ${{ steps.parse_inputs.outputs.platforms }}
-      android_build_type: ${{ steps.parse_inputs.outputs.android_build_type }}
-      macos_arch: ${{ steps.parse_inputs.outputs.macos_arch }}
-      internal_build: ${{ steps.parse_inputs.outputs.internal_build }}
-      upload_url: ${{ steps.create_release.outputs.upload_url }}
+      source: ${{ steps.plan.outputs.source }}
+      version: ${{ steps.plan.outputs.version }}
+      build_number: ${{ steps.plan.outputs.build_number }}
+      internal_build: ${{ steps.plan.outputs.internal_build }}
+      android_build_type: ${{ steps.plan.outputs.android_build_type }}
+      android: ${{ steps.plan.outputs.android }}
+      ios: ${{ steps.plan.outputs.ios }}
+      linux: ${{ steps.plan.outputs.linux }}
+      windows: ${{ steps.plan.outputs.windows }}
+      macos: ${{ steps.plan.outputs.macos }}
+      upload_url: ${{ steps.release.outputs.upload_url }}
+      tag: ${{ steps.release.outputs.tag }}
     steps:
-      - name: Parse Inputs
-        id: parse_inputs
-        run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            # Manual trigger
-            VERSION="${{ github.event.inputs.version }}"
-            BRANCH_NAME="${{ github.event.inputs.branch }}"
-            PLATFORMS="${{ github.event.inputs.platforms }}"
-            ANDROID_BUILD_TYPE="${{ github.event.inputs.android_build_type }}"
-            MACOS_ARCH="${{ github.event.inputs.macos_arch || 'All' }}"
-            INTERNAL_BUILD="${{ github.event.inputs.internal_build }}"
-          elif [[ "${{ github.event_name }}" == "schedule" ]]; then
-            # Scheduled trigger - build all platforms with default settings
-            VERSION="0.15.3"
-            BRANCH_NAME="main"
-            PLATFORMS="all"
-            ANDROID_BUILD_TYPE="both"
-            MACOS_ARCH="All"
-            INTERNAL_BUILD="1"
-
-            CURRENT_TIME_SGT=$(TZ='Asia/Singapore' date +"%Y-%m-%d %H:%M:%S %Z")
-            echo "📅 Scheduled build triggered at $CURRENT_TIME_SGT"
-
-            # Check if there are new commits since last scheduled build
-            # Scheduled builds run at 8 AM and 4 PM SGT (00:00 and 08:00 UTC)
-            CURRENT_HOUR=$(TZ='Asia/Singapore' date +"%H")
-
-            # Get last commit time from source repository
-            LAST_COMMIT_TIME=$(curl -s \
-              -H "Authorization: token ${{ secrets.PRIVATE_REPO_TOKEN }}" \
-              -H "Accept: application/vnd.github.v3+json" \
-              "https://api.github.com/repos/AppFlowy-IO/AppFlowy-Premium/commits/$BRANCH_NAME" \
-              | jq -r '.commit.committer.date')
-
-            if [ -z "$LAST_COMMIT_TIME" ] || [ "$LAST_COMMIT_TIME" == "null" ]; then
-              echo "⚠️ Warning: Could not fetch last commit time, proceeding with build..."
-            else
-              LAST_COMMIT_TIMESTAMP=$(date -u -d "$LAST_COMMIT_TIME" +%s)
-              CURRENT_TIMESTAMP=$(date +%s)
-
-              # Calculate time difference in hours
-              TIME_DIFF_HOURS=$(( ($CURRENT_TIMESTAMP - $LAST_COMMIT_TIMESTAMP) / 3600 ))
-
-              echo "📝 Last commit time: $LAST_COMMIT_TIME"
-              echo "⏱️ Time since last commit: ${TIME_DIFF_HOURS} hours"
-
-              # If last commit is older than 12 hours, skip build
-              # This ensures we catch commits made after the previous scheduled build
-              # (builds run every 8 hours, so 12-hour window provides overlap)
-              if [ $TIME_DIFF_HOURS -ge 12 ]; then
-                echo "✅ No new commits in the last 12 hours (last commit: ${TIME_DIFF_HOURS} hours ago)"
-                echo "⏭️ Skipping build to save resources"
-                echo "skip_build=true" >> $GITHUB_OUTPUT
-                exit 0
-              else
-                echo "🆕 Found new commits within last 12 hours, proceeding with build"
-              fi
-            fi
-          else
-            # Tag trigger
-            TAG_NAME=${GITHUB_REF#refs/tags/}
-            VERSION=$(echo "$TAG_NAME" | cut -f1 -d"_")
-            BRANCH_NAME=$(echo "$TAG_NAME" | cut -f2- -d"_")
-            PLATFORMS="all"
-            ANDROID_BUILD_TYPE="both"
-            MACOS_ARCH="All"
-            INTERNAL_BUILD="1"
-            if [ -z "$BRANCH_NAME" ]; then
-              echo "Error: BRANCH_NAME is empty. The tag name should be in the format of <version>_<branch_name>"
-              exit 1
-            fi
-          fi
-
-          # Input validation
-          if [ -z "$VERSION" ]; then
-            echo "❌ Error: Version cannot be empty"
-            exit 1
-          fi
-
-          if [ -z "$BRANCH_NAME" ]; then
-            echo "❌ Error: Branch name cannot be empty"
-            exit 1
-          fi
-
-          # Validate version format (semantic versioning)
-          if ! [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9]+)*$ ]]; then
-            echo "❌ Error: Version must follow semantic versioning format (e.g., 1.0.0, 1.0.0-beta.1)"
-            exit 1
-          fi
-
-          # Validate platforms
-          VALID_PLATFORMS=("all" "android" "ios" "macos" "windows" "linux" "mobile" "desktop")
-          if [[ ! " ${VALID_PLATFORMS[@]} " =~ " ${PLATFORMS} " ]]; then
-            echo "❌ Error: Invalid platform '$PLATFORMS'. Valid options: ${VALID_PLATFORMS[*]}"
-            exit 1
-          fi
-
-          # Generate build number from timestamp
-          BUILD_NUMBER=$(date +%s)
-
-          # Generate timestamped release tag in SGT (GMT+8) with branch name
-          TIMESTAMP=$(TZ='Asia/Singapore' date +"%y%m%d-%H%M")
-          RELEASE_TAG="${VERSION}-${BRANCH_NAME}-${TIMESTAMP}"
-
-          echo "✅ Validation passed!"
-          echo "📦 Version: $VERSION"
-          echo "🏷️ Release Tag: $RELEASE_TAG"
-          echo "🌿 Branch: $BRANCH_NAME"
-          echo "🚀 Platforms: $PLATFORMS"
-          echo "🔢 Build Number: $BUILD_NUMBER"
-          echo "📱 Android Build Type: $ANDROID_BUILD_TYPE"
-          echo "💻 macOS Architecture: $MACOS_ARCH"
-          echo "🏗️ Internal Build: $INTERNAL_BUILD"
-
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "release_tag=$RELEASE_TAG" >> $GITHUB_OUTPUT
-          echo "branch_name=$BRANCH_NAME" >> $GITHUB_OUTPUT
-          echo "build_number=$BUILD_NUMBER" >> $GITHUB_OUTPUT
-          echo "platforms=$PLATFORMS" >> $GITHUB_OUTPUT
-          echo "android_build_type=$ANDROID_BUILD_TYPE" >> $GITHUB_OUTPUT
-          echo "macos_arch=$MACOS_ARCH" >> $GITHUB_OUTPUT
-          echo "internal_build=$INTERNAL_BUILD" >> $GITHUB_OUTPUT
-
-      - name: Validate Branch Exists
-        if: steps.parse_inputs.outputs.skip_build != 'true'
-        run: |
-          echo "🔍 Checking if branch '${{ steps.parse_inputs.outputs.branch_name }}' exists..."
-
-          # Use GitHub API to check if branch exists (requires token)
-          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-            -H "Authorization: token ${{ secrets.PRIVATE_REPO_TOKEN }}" \
-            -H "Accept: application/vnd.github.v3+json" \
-            "https://api.github.com/repos/AppFlowy-IO/AppFlowy-Premium/branches/${{ steps.parse_inputs.outputs.branch_name }}")
-
-          if [ "$HTTP_STATUS" = "200" ]; then
-            echo "✅ Branch '${{ steps.parse_inputs.outputs.branch_name }}' exists"
-          elif [ "$HTTP_STATUS" = "404" ]; then
-            echo "❌ Error: Branch '${{ steps.parse_inputs.outputs.branch_name }}' does not exist in AppFlowy-Premium repository"
-            exit 1
-          else
-            echo "⚠️ Warning: Could not verify branch existence (HTTP $HTTP_STATUS). Proceeding anyway..."
-            echo "This will be validated during checkout."
-          fi
-
-      - name: Check Required Secrets
-        if: steps.parse_inputs.outputs.skip_build != 'true'
-        run: |
-          echo "🔐 Checking required secrets availability..."
-
-          MISSING_SECRETS=()
-
-          # Check for basic secrets
-          if [ -z "${{ secrets.PRIVATE_REPO_TOKEN }}" ]; then
-            MISSING_SECRETS+=("PRIVATE_REPO_TOKEN")
-          fi
-
-          if [ -z "${{ secrets.ADMIN_GITHUB_TOKEN }}" ]; then
-            MISSING_SECRETS+=("ADMIN_GITHUB_TOKEN")
-          fi
-
-          # Check platform-specific secrets if needed
-          if [[ "${{ steps.parse_inputs.outputs.platforms }}" == *"android"* ]] || [[ "${{ steps.parse_inputs.outputs.platforms }}" == "all" ]] || [[ "${{ steps.parse_inputs.outputs.platforms }}" == "mobile" ]]; then
-            if [ -z "${{ secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 }}" ]; then
-              MISSING_SECRETS+=("ANDROID_UPLOAD_KEYSTORE_BASE64")
-            fi
-          fi
-
-          if [[ "${{ steps.parse_inputs.outputs.platforms }}" == *"ios"* ]] || [[ "${{ steps.parse_inputs.outputs.platforms }}" == "all" ]] || [[ "${{ steps.parse_inputs.outputs.platforms }}" == "mobile" ]]; then
-            if [ -z "${{ secrets.IOS_CERTIFICATE_BASE64 }}" ]; then
-              MISSING_SECRETS+=("IOS_CERTIFICATE_BASE64")
-            fi
-          fi
-
-          if [[ "${{ steps.parse_inputs.outputs.platforms }}" == *"macos"* ]] || [[ "${{ steps.parse_inputs.outputs.platforms }}" == "all" ]] || [[ "${{ steps.parse_inputs.outputs.platforms }}" == "desktop" ]]; then
-            if [ -z "${{ secrets.MACOS_CERTIFICATE_BASE64 }}" ]; then
-              echo "⚠️ Warning: MACOS_CERTIFICATE_BASE64 not set. macOS builds will not be code signed."
-            fi
-          fi
-
-          if [ ${#MISSING_SECRETS[@]} -ne 0 ]; then
-            echo "❌ Error: Missing required secrets: ${MISSING_SECRETS[*]}"
-            echo "Please configure these secrets in the repository settings."
-            exit 1
-          fi
-
-          echo "✅ All required secrets are available"
-
-      - name: Checkout source code
-        if: steps.parse_inputs.outputs.skip_build != 'true'
-        uses: actions/checkout@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          repository: AppFlowy-IO/AppFlowy-Premium
-          ref: ${{ steps.parse_inputs.outputs.branch_name }}
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          fetch-depth: 0
-
-      - name: Resolve source commit
-        if: steps.parse_inputs.outputs.skip_build != 'true'
-        id: source
-        shell: bash
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Install Python
-        if: steps.parse_inputs.outputs.skip_build != 'true' && contains(fromJSON('["all","desktop","macos","windows","linux"]'), steps.parse_inputs.outputs.platforms)
-        uses: actions/setup-python@v5
+          persist-credentials: false
+      - id: plan
+        uses: ./.github/actions/release-input
         with:
-          python-version: "3.11"
+          target: manifest
+          bundle: ${{ inputs.manifest }}
 
-      - name: Generate desktop update manifest
-        if: steps.parse_inputs.outputs.skip_build != 'true' && contains(fromJSON('["all","desktop","macos","windows","linux"]'), steps.parse_inputs.outputs.platforms)
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ steps.parse_inputs.outputs.version }}
-        run: |
-          set -euo pipefail
-          generator=frontend/scripts/tool/generate_desktop_update_manifest.py
-          if [ ! -f "$generator" ]; then
-            echo "::error::Desktop source does not contain $generator. Build a revision with desktop update manifest support."
-            exit 1
-          fi
-          python "$generator" --version "$RELEASE_VERSION" --output desktop-update.json
-
-      - name: Upload desktop update manifest
-        if: steps.parse_inputs.outputs.skip_build != 'true' && contains(fromJSON('["all","desktop","macos","windows","linux"]'), steps.parse_inputs.outputs.platforms)
+      - name: Preserve desktop update metadata
+        if: steps.plan.outputs.windows != '' || steps.plan.outputs.linux != '' || steps.plan.outputs.macos != ''
         uses: actions/upload-artifact@v4
         with:
           name: desktop-update.json
           path: desktop-update.json
           if-no-files-found: error
 
-      - name: Create release notes
-        if: steps.parse_inputs.outputs.skip_build != 'true'
-        id: create_release_notes
+      - name: Create a draft for the selected packages
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          SOURCE: ${{ steps.plan.outputs.source }}
         run: |
-          BUILD_TIME_SGT=$(TZ='Asia/Singapore' date +"%Y-%m-%d %H:%M:%S %Z")
-          COMMITS=$(git log -5 --pretty=format:"- %h - %s (%an)" || echo "No commits available")
-
-          ADDITIONAL_NOTES=""
-          if [[ "${{ github.event.inputs.release_notes }}" != "" ]]; then
-            ADDITIONAL_NOTES="${{ github.event.inputs.release_notes }}"
+          set -euo pipefail
+          tag="$VERSION-${SOURCE:0:10}-$(TZ=Asia/Singapore date +%y%m%d-%H%M)-$GITHUB_RUN_ID"
+          url=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$tag" \
+            -f name="$tag" -f target_commitish="$GITHUB_SHA" -F draft=true \
+            -f body="Release $VERSION built from $SOURCE." --jq .upload_url)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "upload_url=$url" >> "$GITHUB_OUTPUT"
+          if [[ -f desktop-update.json ]]; then
+            gh release upload "$tag" desktop-update.json
           fi
 
-          RELEASE_NOTES=$(cat <<EOF
-          # Release ${{ steps.parse_inputs.outputs.version }}
-
-          **Branch:** ${{ steps.parse_inputs.outputs.branch_name }}
-          **Source Commit:** ${{ steps.source.outputs.sha }}
-          **Build Time (SGT/GMT+8):** ${BUILD_TIME_SGT}
-          **Triggered By:** @${{ github.actor }}
-          **Build Number:** ${{ steps.parse_inputs.outputs.build_number }}
-          **Platforms:** ${{ steps.parse_inputs.outputs.platforms }}
-
-          ---
-
-          ## What's Changed
-
-          ### Recent Commits
-          ${COMMITS}
-
-          ${ADDITIONAL_NOTES:+### Additional Notes}
-          ${ADDITIONAL_NOTES}
-
-          ---
-
-          ### Build Artifacts
-
-          - Android APK/AAB: Available for download
-          - iOS IPA: Available for download
-          - macOS DMG: Available for download
-          - Windows EXE: Available for download
-          - Linux AppImage: Available for download
-          - Desktop update metadata: desktop-update.json (desktop builds)
-
-          *Note: Only artifacts for the selected platforms will be available.*
-          EOF
-          )
-
-          echo "release_notes<<EOF" >> $GITHUB_OUTPUT
-          echo "$RELEASE_NOTES" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
-        shell: bash
-
-      - name: Create release
-        if: steps.parse_inputs.outputs.skip_build != 'true'
-        id: create_release
-        uses: actions/create-release@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ steps.parse_inputs.outputs.release_tag }}
-          release_name: ${{ steps.parse_inputs.outputs.release_tag }}
-          body: ${{ steps.create_release_notes.outputs.release_notes }}
-
-      - name: Upload desktop update manifest to release
-        if: steps.parse_inputs.outputs.skip_build != 'true' && contains(fromJSON('["all","desktop","macos","windows","linux"]'), steps.parse_inputs.outputs.platforms)
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: desktop-update.json
-          asset_name: desktop-update.json
-          asset_content_type: application/json
-
-  build-android-apk:
-    name: Build Android APK
+  build-android:
+    name: Build Android
     needs: prepare
-    if: needs.prepare.outputs.skip_build != 'true' && (contains(needs.prepare.outputs.platforms, 'all') || contains(needs.prepare.outputs.platforms, 'android') || contains(needs.prepare.outputs.platforms, 'mobile')) && (needs.prepare.outputs.android_build_type == 'apk' || needs.prepare.outputs.android_build_type == 'both')
+    if: needs.prepare.outputs.android != ''
     uses: ./.github/workflows/android.yaml
     with:
-      repo: AppFlowy-IO/AppFlowy-Premium
-      branch: ${{ needs.prepare.outputs.source_sha }}
+      bundle: ${{ needs.prepare.outputs.android }}
       build_name: ${{ needs.prepare.outputs.version }}
       build_number: ${{ needs.prepare.outputs.build_number }}
-      build_type: apk
+      build_type: ${{ needs.prepare.outputs.android_build_type }}
       internal_build: ${{ needs.prepare.outputs.internal_build }}
       upload_url: ${{ needs.prepare.outputs.upload_url }}
-    secrets: inherit
-
-  build-android-aab:
-    name: Build Android AAB
-    needs: prepare
-    if: needs.prepare.outputs.skip_build != 'true' && (contains(needs.prepare.outputs.platforms, 'all') || contains(needs.prepare.outputs.platforms, 'android') || contains(needs.prepare.outputs.platforms, 'mobile')) && (needs.prepare.outputs.android_build_type == 'appbundle' || needs.prepare.outputs.android_build_type == 'both')
-    uses: ./.github/workflows/android.yaml
-    with:
-      repo: AppFlowy-IO/AppFlowy-Premium
-      branch: ${{ needs.prepare.outputs.source_sha }}
-      build_name: ${{ needs.prepare.outputs.version }}
-      build_number: ${{ needs.prepare.outputs.build_number }}
-      build_type: appbundle
-      internal_build: ${{ needs.prepare.outputs.internal_build }}
-      upload_url: ${{ needs.prepare.outputs.upload_url }}
-    secrets: inherit
+    secrets:
+      FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
+      BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
+      ANDROID_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
+      ANDROID_UPLOAD_KEYSTORE_BASE64: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 }}
+      ANDROID_UPLOAD_KEYSTORE_KEY_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_KEY_PASSWORD }}
+      ANDROID_UPLOAD_KEYSTORE_STORE_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_STORE_PASSWORD }}
+      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+      SENTRY_TOKEN: ${{ secrets.SENTRY_TOKEN }}
 
   build-ios:
     name: Build iOS
     needs: prepare
-    if: needs.prepare.outputs.skip_build != 'true' && (contains(needs.prepare.outputs.platforms, 'all') || contains(needs.prepare.outputs.platforms, 'ios') || contains(needs.prepare.outputs.platforms, 'mobile'))
+    if: needs.prepare.outputs.ios != ''
     uses: ./.github/workflows/ios.yaml
     with:
-      repo: AppFlowy-IO/AppFlowy-Premium
-      branch: ${{ needs.prepare.outputs.source_sha }}
+      bundle: ${{ needs.prepare.outputs.ios }}
       build_name: ${{ needs.prepare.outputs.version }}
-      build_number: ${{ needs.prepare.outputs.build_number }}
+      # Both embedded iOS extension targets still set CURRENT_PROJECT_VERSION to 1.
+      build_number: '1'
       internal_build: ${{ needs.prepare.outputs.internal_build }}
       upload_url: ${{ needs.prepare.outputs.upload_url }}
-    secrets: inherit
+    secrets:
+      FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
+      BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
+      IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64: ${{ secrets.IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64 }}
+      IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+      IOS_KEYCHAIN_PASSWORD: ${{ secrets.IOS_KEYCHAIN_PASSWORD }}
+      IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+      IOS_WIDGET_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_WIDGET_PROVISION_PROFILE_BASE64 }}
+      IOS_SHARE_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_SHARE_PROVISION_PROFILE_BASE64 }}
+      P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+      SENTRY_TOKEN: ${{ secrets.SENTRY_TOKEN }}
 
   build-macos:
     name: Build macOS
     needs: prepare
-    if: needs.prepare.outputs.skip_build != 'true' && (contains(needs.prepare.outputs.platforms, 'all') || contains(needs.prepare.outputs.platforms, 'macos') || contains(needs.prepare.outputs.platforms, 'desktop'))
+    if: needs.prepare.outputs.macos != ''
     uses: ./.github/workflows/macos.yaml
     with:
-      repo: AppFlowy-IO/AppFlowy-Premium
-      branch: ${{ needs.prepare.outputs.source_sha }}
+      bundle: ${{ needs.prepare.outputs.macos }}
       build_name: ${{ needs.prepare.outputs.version }}
-      arch: ${{ needs.prepare.outputs.macos_arch }}
+      arch: All
       internal_build: ${{ needs.prepare.outputs.internal_build }}
       upload_url: ${{ needs.prepare.outputs.upload_url }}
-    secrets: inherit
+    secrets:
+      FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
+      BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
+      MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+      MACOS_CODESIGN_ID: ${{ secrets.MACOS_CODESIGN_ID }}
+      MACOS_NOTARY_PWD: ${{ secrets.MACOS_NOTARY_PWD }}
+      MACOS_NOTARY_USER: ${{ secrets.MACOS_NOTARY_USER }}
+      MACOS_TEAM_ID: ${{ secrets.MACOS_TEAM_ID }}
+      P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
 
   build-windows:
     name: Build Windows
     needs: prepare
-    if: needs.prepare.outputs.skip_build != 'true' && (contains(needs.prepare.outputs.platforms, 'all') || contains(needs.prepare.outputs.platforms, 'windows') || contains(needs.prepare.outputs.platforms, 'desktop'))
+    if: needs.prepare.outputs.windows != ''
     uses: ./.github/workflows/windows.yaml
     with:
-      repo: AppFlowy-IO/AppFlowy-Premium
-      branch: ${{ needs.prepare.outputs.source_sha }}
+      bundle: ${{ needs.prepare.outputs.windows }}
       build_name: ${{ needs.prepare.outputs.version }}
       internal_build: ${{ needs.prepare.outputs.internal_build }}
       upload_url: ${{ needs.prepare.outputs.upload_url }}
-    secrets: inherit
+    secrets:
+      FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
+      BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
 
   build-linux:
     name: Build Linux
     needs: prepare
-    if: needs.prepare.outputs.skip_build != 'true' && (contains(needs.prepare.outputs.platforms, 'all') || contains(needs.prepare.outputs.platforms, 'linux') || contains(needs.prepare.outputs.platforms, 'desktop'))
+    if: needs.prepare.outputs.linux != ''
     uses: ./.github/workflows/linux.yaml
     with:
-      repo: AppFlowy-IO/AppFlowy-Premium
-      branch: ${{ needs.prepare.outputs.source_sha }}
+      bundle: ${{ needs.prepare.outputs.linux }}
       build_name: ${{ needs.prepare.outputs.version }}
       internal_build: ${{ needs.prepare.outputs.internal_build }}
       upload_url: ${{ needs.prepare.outputs.upload_url }}
-    secrets: inherit
+    secrets:
+      FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
+      BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
 
-  # notify-failure:
-  #   runs-on: ubuntu-latest
-  #   needs: [build-android-apk, build-android-aab, build-ios, build-macos, build-windows, build-linux]
-  #   if: failure()
-  #   steps:
-  #     - uses: 8398a7/action-slack@v3
-  #       with:
-  #         status: ${{ job.status }}
-  #         text: |
-  #           🔴🔴🔴 Workflow ${{ github.workflow }} in repository ${{ github.repository }} failed 🔴🔴🔴
-  #           Version: ${{ needs.prepare.outputs.version }}
-  #           Branch: ${{ needs.prepare.outputs.branch_name }}
-  #           Platforms: ${{ needs.prepare.outputs.platforms }}
-  #         fields: repo,message,author,eventName,ref,workflow
-  #       env:
-  #         SLACK_WEBHOOK_URL: ${{ secrets.RELEASE_SLACK_WEBHOOK }}
-  #       if: always()
-
-  notify-success:
+  publish:
+    name: Publish validated release
+    needs: [prepare, build-android, build-ios, build-macos, build-windows, build-linux]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
+      (needs.prepare.outputs.android == '' || needs.build-android.result == 'success') &&
+      (needs.prepare.outputs.ios == '' || needs.build-ios.result == 'success') &&
+      (needs.prepare.outputs.macos == '' || needs.build-macos.result == 'success') &&
+      (needs.prepare.outputs.linux == '' || needs.build-linux.result == 'success') &&
+      (needs.prepare.outputs.windows == '' || needs.build-windows.result == 'success')
     runs-on: ubuntu-latest
-    needs:
-      [
-        prepare,
-        build-android-apk,
-        build-android-aab,
-        build-ios,
-        build-macos,
-        build-windows,
-        build-linux,
-      ]
-    if: success() && needs.prepare.outputs.skip_build != 'true'
+    permissions:
+      contents: write
     steps:
+      - name: Publish after all selected jobs succeed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
       - uses: 8398a7/action-slack@v3
         with:
-          status: ${{ job.status }}
+          status: success
           text: |
-            ✅ Release build completed successfully!
-
-            **Version:** ${{ needs.prepare.outputs.version }}
-            **Release Tag:** ${{ needs.prepare.outputs.release_tag }}
-            **Branch:** ${{ needs.prepare.outputs.branch_name }}
-            **Platforms:** ${{ needs.prepare.outputs.platforms }}
-
-            📦 Check the release at: https://github.com/${{ github.repository }}/releases/tag/${{ needs.prepare.outputs.release_tag }}
+            Release ${{ needs.prepare.outputs.version }} is available.
+            https://github.com/${{ github.repository }}/releases/tag/${{ needs.prepare.outputs.tag }}
           fields: repo,message,commit,author,eventName,ref,workflow,job,took
         env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-        if: always()
+          SLACK_WEBHOOK_URL: ${{ secrets.RELEASE_SLACK_WEBHOOK }}

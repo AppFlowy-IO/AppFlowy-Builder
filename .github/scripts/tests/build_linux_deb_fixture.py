@@ -34,7 +34,7 @@ def main():
         args.frontend / "scripts/linux_distribution",
         frontend / "scripts/linux_distribution",
     )
-    shutil.copytree(builder / ".github/scripts", output / ".builder/.github/scripts")
+    shutil.copytree(builder / ".github/scripts", output / ".github/scripts")
     policy = args.frontend / "appflowy_flutter/linux/host_runtime_libraries.regex"
     if policy.exists():
         target = frontend / "appflowy_flutter/linux" / policy.name

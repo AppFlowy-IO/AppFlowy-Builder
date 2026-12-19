@@ -61,7 +61,7 @@ def main():
         original_binary = (app / executable).read_bytes()
         original_library = (app / library).read_bytes()
 
-        tools = root / ".builder/.github/scripts"
+        tools = root / ".github/scripts"
         tools.mkdir(parents=True)
         shutil.copy2(THIN, tools / THIN.name)
         environment = {**os.environ, "MACOS_APP_RELEASE_PATH": str(release),

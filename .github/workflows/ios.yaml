@@ -1,42 +1,9 @@
 name: Build AppFlowy iOS
-run-name: Build ${{ github.event.inputs.branch }}/${{ github.event.inputs.build_name }} - ${{ github.event.inputs.internal_build }}
-
 on:
-  workflow_dispatch:
-    inputs:
-      repo:
-        description: "Repo"
-        required: true
-        default: "AppFlowy-IO/AppFlowy-Premium"
-      branch:
-        description: "Branch"
-        required: true
-        default: "main"
-      build_name:
-        description: "Build Version (it should match the version in pubspec.yaml)"
-        required: true
-        default: "0.15.3"
-      build_number:
-        description: "Build Number (it should be unique)"
-        required: true
-        default: "1"
-      internal_build:
-        type: choice
-        description: "Internal Build Type (1 for internal, 0 for external)"
-        required: true
-        default: "1"
-        options:
-          - "0"
-          - "1"
-          - "2"
   workflow_call:
     inputs:
-      repo:
-        description: "Repo"
-        required: true
-        type: string
-      branch:
-        description: "Branch"
+      bundle:
+        description: Private release input identifier
         required: true
         type: string
       build_name:
@@ -55,28 +22,64 @@ on:
         description: "Upload URL for release assets"
         required: false
         type: string
-
-env:
-  FLUTTER_VERSION: "3.41.9"
-  RUST_TOOLCHAIN: "1.92.0"
+    secrets:
+      BUILDER_CLIENT_DEFINES_JSON:
+        required: true
+      FIREBASE_OPTIONS_DART_BASE64:
+        required: true
+      IOS_CERTIFICATE_BASE64:
+        required: true
+      IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64:
+        required: true
+      IOS_KEYCHAIN_PASSWORD:
+        required: true
+      IOS_PROVISION_PROFILE_BASE64:
+        required: true
+      IOS_SHARE_PROVISION_PROFILE_BASE64:
+        required: true
+      IOS_WIDGET_PROVISION_PROFILE_BASE64:
+        required: true
+      P12_PASSWORD:
+        required: true
+      SENTRY_DSN:
+        required: false
+      SENTRY_TOKEN:
+        required: false
 
 jobs:
   build:
-    strategy:
-      fail-fast: true
-      matrix:
-        os: [macos-26-intel]
-        include:
-          - target: aarch64-apple-ios
-    runs-on: ${{ matrix.os }}
+    name: ios-arm64
+    permissions:
+      contents: write
+      id-token: write
+    runs-on: macos-26-intel
+    env:
+      BUILD_VERSION: ${{ inputs.build_name }}
+      BUILD_NUMBER: ${{ inputs.build_number }}
 
     steps:
-      - name: Checkout source code
-        uses: actions/checkout@v2
+      - name: Check out Builder
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ${{ inputs.repo }}
-          ref: ${{ inputs.branch }}
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+
+      - name: Verify prebuilt release input
+        uses: ./.github/actions/release-input
+        with:
+          target: ios-arm64
+          bundle: ${{ inputs.bundle }}
+          version: ${{ inputs.build_name }}
+          internal_build: ${{ inputs.internal_build }}
+
+      - name: Configure release
+        uses: ./.github/actions/configure-release
+        with:
+          target: ios
+          internal_build: ${{ inputs.internal_build }}
+          firebase_options: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
+          client_defines: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
+          google_services: ${{ secrets.IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64 }}
+          sentry_dsn: ${{ secrets.SENTRY_DSN }}
 
       - uses: maxim-lobanov/setup-xcode@v1
         with:
@@ -108,6 +111,17 @@ jobs:
             exit 1
           fi
         shell: bash
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: false
+
+      - name: Resolve iOS dependencies
+        working-directory: frontend/appflowy_flutter
+        run: flutter pub get --enforce-lockfile
 
       - name: Install the Apple certificate and provisioning profile
         env:
@@ -146,153 +160,66 @@ jobs:
           cp $WPP_PATH ~/Library/MobileDevice/Provisioning\ Profiles
           cp $SPP_PATH ~/Library/MobileDevice/Provisioning\ Profiles
 
-      - name: Install Rust toolchain
-        id: rust_toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          target: ${{ matrix.target }}
-          override: true
-          profile: minimal
-
-      - name: Use the Flutter version pinned by the Desktop source being built
-        # Desktop pins Flutter in appflowy_flutter/.fvmrc; revisions without
-        # the pin keep the workflow default.
-        shell: bash
-        run: |
-          pin=frontend/appflowy_flutter/.fvmrc
-          if [[ -f "$pin" ]]; then
-            version=$(jq -er '.flutter' "$pin" | tr -d '\r')
-            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "$pin must pin an exact Flutter release, not '$version'" >&2
-              exit 1
-            fi
-            echo "FLUTTER_VERSION=$version" >> "$GITHUB_ENV"
-            echo "Using Flutter $version from $pin"
-          fi
-
-      - name: Install flutter
-        id: flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: "stable"
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
-
-      - uses: davidB/rust-cargo-make@v1
-        with:
-          version: "0.37.18"
-
-      - name: Install prerequisites
-        working-directory: frontend
-        run: |
-          rustup target install aarch64-apple-ios
-          cargo install duckscript_cli --force --locked
-          cargo install cargo-lipo --force --locked
-          cargo make appflowy-flutter-deps-tools
-        shell: bash
-
-      - name: Generate env file
+      - name: Build and export signed IPA
         working-directory: frontend/appflowy_flutter
-        run: |
-          echo "INTERNAL_BUILD=${{ inputs.internal_build }}" >> .env
-          echo "SENTRY_DSN=${{ secrets.SENTRY_DSN }}" >> .env
         shell: bash
-
-      - name: Configure Git credentials for Cargo
         run: |
-          git config --global credential.helper store
-          echo "https://${{ secrets.ADMIN_GITHUB_TOKEN }}:x-oauth-basic@github.com" > ~/.git-credentials
+          set -euo pipefail
+          flutter build ipa --release --no-pub --build-name="$BUILD_VERSION" --build-number="$BUILD_NUMBER" \
+            --dart-define-from-file="$RUNNER_TEMP/client-defines.json" \
+            --split-debug-info=./debug_info --obfuscate >"$RUNNER_TEMP/flutter-build.log" 2>&1 || {
+            echo "::error::Flutter ios release compilation failed"
+            exit 1
+          }
+          # Flutter can return success after archive creation but fail IPA export.
+          shopt -s nullglob
+          packages=(build/ios/ipa/*.ipa)
+          [[ ${#packages[@]} == 1 && -s "${packages[0]}" ]]
+          mkdir -p build/ios/distribution
+          mv "${packages[0]}" "build/ios/distribution/AppFlowy-$BUILD_VERSION.ipa"
 
-      - name: Build AppFlowy
-        working-directory: frontend
+      - name: Check release payload
         run: |
-          export CARGO_FEATURE_NO_NEON=1
+          python -I -B .github/scripts/verify_release_payload.py --archive "frontend/appflowy_flutter/build/ios/distribution/AppFlowy-$BUILD_VERSION.ipa"
 
-          cargo make --profile production-ios-arm64 appflowy-core-dev-ios
-          cargo make --profile production-ios-arm64 code_generation
-
-          cd appflowy_flutter
-          flutter build ipa --build-name ${{ inputs.build_name }} --build-number 1 --split-debug-info=./debug_info --obfuscate
-      - name: Upload ipa
+      - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: AppFlowy-${{ inputs.build_name }}.xcarchive
-          path: frontend/appflowy_flutter/build/ios/archive/Runner.xcarchive
-
-      - name: Upload debug symbols
-        uses: actions/upload-artifact@v4
-        with:
-          name: AppFlowy-${{ inputs.build_name }}-ios-debug-symbols
-          path: frontend/appflowy_flutter/debug_info
+          name: AppFlowy-${{ inputs.build_name }}.ipa
+          path: frontend/appflowy_flutter/build/ios/distribution/AppFlowy-${{ inputs.build_name }}.ipa
+          if-no-files-found: error
 
       - name: Upload IPA to Release
         if: inputs.upload_url != ''
+        env:
+          UPLOAD_URL: ${{ inputs.upload_url }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # First, we need to export the IPA from the xcarchive
-          xcodebuild -exportArchive \
-            -archivePath "frontend/appflowy_flutter/build/ios/archive/Runner.xcarchive" \
-            -exportPath "frontend/appflowy_flutter/build/ios/ipa" \
-            -exportOptionsPlist "frontend/appflowy_flutter/ios/ExportOptions.plist" || {
-              echo "Warning: IPA export failed. Uploading xcarchive instead."
-              # If IPA export fails, upload the xcarchive
-              cd frontend/appflowy_flutter/build/ios/archive
-              zip -r "AppFlowy-${{ inputs.build_name }}.xcarchive.zip" Runner.xcarchive
-
-              filename="AppFlowy-${{ inputs.build_name }}.xcarchive.zip"
-              filepath="AppFlowy-${{ inputs.build_name }}.xcarchive.zip"
-
-              # URL encode the filename
-              encoded_filename=$(echo -n "$filename" | jq -sRr @uri)
-
-              # Remove the {?name,label} template from upload URL if present
-              upload_url=$(echo "${{ inputs.upload_url }}" | sed 's/{[^}]*}//g')
-
-              echo "Uploading $filename to release..."
-
-              curl -L \
-                -X POST \
-                -H "Accept: application/vnd.github.v3+json" \
-                -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-                -H "Content-Type: application/octet-stream" \
-                --data-binary @"$filepath" \
-                "${upload_url}?name=${encoded_filename}" \
-                --fail-with-body
-              exit 0
-            }
-
-          # If we get here, IPA export succeeded
-          filename="AppFlowy-${{ inputs.build_name }}.ipa"
-          filepath="frontend/appflowy_flutter/build/ios/ipa/Runner.ipa"
-
-          # Rename the IPA file
-          mv "$filepath" "frontend/appflowy_flutter/build/ios/ipa/$filename"
-          filepath="frontend/appflowy_flutter/build/ios/ipa/$filename"
-
-          # URL encode the filename
-          encoded_filename=$(echo -n "$filename" | jq -sRr @uri)
-
-          # Remove the {?name,label} template from upload URL if present
-          upload_url=$(echo "${{ inputs.upload_url }}" | sed 's/{[^}]*}//g')
-
-          echo "Uploading $filename to release..."
-
-          curl -L \
-            -X POST \
-            -H "Accept: application/vnd.github.v3+json" \
-            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+          filename="AppFlowy-$BUILD_VERSION.ipa"
+          filepath="frontend/appflowy_flutter/build/ios/distribution/$filename"
+          encoded_filename=$(jq -nr --arg name "$filename" '$name | @uri')
+          curl --fail-with-body --location \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
             -H "Content-Type: application/octet-stream" \
-            --data-binary @"$filepath" \
-            "${upload_url}?name=${encoded_filename}" \
-            --fail-with-body
+            --data-binary "@$filepath" \
+            "${UPLOAD_URL%%\{*}?name=$encoded_filename"
+
+      - name: Check for direct symbol upload
+        id: symbols
+        env:
+          ENABLED: ${{ secrets.SENTRY_TOKEN != '' }}
+        run: echo "enabled=$ENABLED" >> "$GITHUB_OUTPUT"
 
       - name: Setup Sentry CLI
+        if: steps.symbols.outputs.enabled == 'true'
         uses: mathieu-bour/setup-sentry-cli@v1
         with:
           version: latest
-          token: ${{ SECRETS.SENTRY_TOKEN }}
+          token: ${{ secrets.SENTRY_TOKEN }}
           organization: appflowy
           project: appflowy
 
       - name: Upload symbols to Sentry
-        run: sentry-cli debug-files upload -o appflowy -p appflowy frontend/appflowy_flutter/build
+        if: steps.symbols.outputs.enabled == 'true'
+        run: sentry-cli debug-files upload -o appflowy -p appflowy frontend/appflowy_flutter/debug_info

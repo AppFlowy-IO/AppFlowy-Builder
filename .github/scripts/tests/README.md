@@ -18,23 +18,16 @@ Signing, DMG creation, notarization, and the full Flutter/Rust build require CI.
 
 ## Desktop update manifest regression checks
 
-The Builder workflows run the generator from the same Desktop source revision
-as the installers. With Python 3.10+ and PyYAML installed, run:
+With Python 3.12 and PyYAML, run the release input checks locally.
 
 ```sh
-python3 .github/scripts/tests/test_desktop_update_metadata.py \
-  --frontend /path/to/AppFlowy-Premium/frontend
+python3 -B -m unittest discover -s .github/scripts/tests -p 'test_desktop_update_metadata.py'
+python3 -B -m unittest discover -s .github/scripts/tests -p 'test_prebuilt_platforms.py'
 ```
 
-Use a Desktop revision containing
-`scripts/tool/generate_desktop_update_manifest.py`. The fixture copies that
-generator and its actual compatibility policy into temporary directories and
-executes all four workflows' actual generation steps. It checks the generated
-version and server minimum, rejects missing source files, unreviewed versions,
-prereleases, and shell input, and verifies source commit pinning, desktop-only
-generation, single-owner artifact uploads, and Linux's existing publishing gates.
-It does not modify the supplied source, change settings, build installers, or
-contact GitHub. Runner-specific packaging and release uploads still require CI.
+The private controller tests the policy generator on the exact Desktop commit.
+These public checks validate the resulting metadata, source revision and
+release inputs, including partial platform selections and rejected archives.
 
 ## Linux packaging
 

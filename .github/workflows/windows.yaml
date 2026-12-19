@@ -1,37 +1,9 @@
 name: Build AppFlowy Windows
-run-name: Build ${{ github.event.inputs.branch }}/${{ github.event.inputs.build_name }} - ${{ github.event.inputs.internal_build }}
-
 on:
-  workflow_dispatch:
-    inputs:
-      repo:
-        description: "Repo"
-        required: true
-        default: "AppFlowy-IO/AppFlowy-Premium"
-      branch:
-        description: "Branch"
-        required: true
-        default: "main"
-      build_name:
-        description: "Build Version (it should match the version in pubspec.yaml)"
-        required: true
-        default: "0.15.3"
-      internal_build:
-        type: choice
-        description: "Internal Build Type (1 for internal, 0 for external)"
-        required: true
-        default: "1"
-        options:
-          - "0"
-          - "1"
   workflow_call:
     inputs:
-      repo:
-        description: "Repo"
-        required: true
-        type: string
-      branch:
-        description: "Branch"
+      bundle:
+        description: Private release input identifier
         required: true
         type: string
       build_name:
@@ -46,14 +18,20 @@ on:
         description: "Upload URL for release assets"
         required: false
         type: string
-
-env:
-  FLUTTER_VERSION: "3.41.9"
-  RUST_TOOLCHAIN: "1.92.0"
+    secrets:
+      BUILDER_CLIENT_DEFINES_JSON:
+        required: true
+      FIREBASE_OPTIONS_DART_BASE64:
+        required: true
 
 jobs:
   build:
+    name: windows-x86_64
+    permissions:
+      contents: write
+      id-token: write
     env:
+      BUILD_VERSION: ${{ inputs.build_name }}
       WINDOWS_APP_RELEASE_PATH: frontend\appflowy_flutter\product\${{ inputs.build_name }}\windows
       WINDOWS_ZIP_NAME: AppFlowy-${{ inputs.build_name }}-windows-x86_64.zip
       WINDOWS_INSTALLER_NAME: AppFlowy-${{ inputs.build_name }}-windows-x86_64
@@ -71,139 +49,57 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: Checkout source code
-        uses: actions/checkout@v4
+      - name: Check out Builder
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ${{ inputs.repo }}
-          ref: ${{ inputs.branch }}
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
 
-      - name: Checkout packaging tools
-        uses: actions/checkout@v4
+      - name: Verify prebuilt release input
+        uses: ./.github/actions/release-input
         with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.sha }}
-          path: .builder
+          target: windows-x86_64
+          bundle: ${{ inputs.bundle }}
+          version: ${{ inputs.build_name }}
+          internal_build: ${{ inputs.internal_build }}
 
-      - name: Install Python
-        uses: actions/setup-python@v5
+      - name: Configure release
+        uses: ./.github/actions/configure-release
         with:
-          python-version: "3.11"
+          target: windows
+          internal_build: ${{ inputs.internal_build }}
+          firebase_options: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
+          client_defines: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
 
-      - name: Generate desktop update manifest
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ inputs.build_name }}
-        run: |
-          set -euo pipefail
-          generator=frontend/scripts/tool/generate_desktop_update_manifest.py
-          if [ ! -f "$generator" ]; then
-            echo "::error::Desktop source does not contain $generator. Build a revision with desktop update manifest support."
-            exit 1
-          fi
-          python "$generator" --version "$RELEASE_VERSION" --output desktop-update.json
-
-      - name: Upload desktop update manifest
-        if: inputs.upload_url == ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: desktop-update.json
-          path: desktop-update.json
-          if-no-files-found: error
-
-      - name: Use the Flutter version pinned by the Desktop source being built
-        # Desktop pins Flutter in appflowy_flutter/.fvmrc; revisions without
-        # the pin keep the workflow default.
-        shell: bash
-        run: |
-          pin=frontend/appflowy_flutter/.fvmrc
-          if [[ -f "$pin" ]]; then
-            version=$(jq -er '.flutter' "$pin" | tr -d '\r')
-            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "$pin must pin an exact Flutter release, not '$version'" >&2
-              exit 1
-            fi
-            echo "FLUTTER_VERSION=$version" >> "$GITHUB_ENV"
-            echo "Using Flutter $version from $pin"
-          fi
-
-      - name: Install flutter
+      - name: Install Flutter
         uses: subosito/flutter-action@v2
         with:
-          cache: true
-          channel: "stable"
+          channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: x86_64-pc-windows-msvc
-          components: rustfmt
-
-      - uses: davidB/rust-cargo-make@v1
-        with:
-          version: "0.37.18"
-
-      - name: Install prerequisites
-        working-directory: frontend
-        run: |
-          vcpkg integrate install
-          cargo install duckscript_cli --force --locked
-
-      - name: Generate env file
-        working-directory: frontend/appflowy_flutter
-        run: |
-          echo "INTERNAL_BUILD=${{ inputs.internal_build }}" >> .env
-        shell: bash
-
-      - name: Configure Git credentials for Cargo
-        shell: bash
-        env:
-          CARGO_NET_GIT_FETCH_WITH_CLI: true
-        run: |
-          git config --global credential.helper store
-          git config --system core.longpaths true
-          echo "https://${{ secrets.ADMIN_GITHUB_TOKEN }}:x-oauth-basic@github.com" > ~/.git-credentials
-          git config --global url."https://${{ secrets.ADMIN_GITHUB_TOKEN }}:x-oauth-basic@github.com/".insteadOf "https://github.com/"
+          cache: false
 
       - name: Build Windows app
-        working-directory: frontend
-        # the cargo make script has to be run separately because of file locking issues
+        working-directory: frontend/appflowy_flutter
         run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item "$env:GITHUB_WORKSPACE\scripts\update_keys\windows-dsa.pem" dsa_pub.pem
+          vcpkg integrate install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           flutter config --enable-windows-desktop
-          dart ./scripts/flutter_release_build/build_flowy.dart exclude-directives . ${{ inputs.build_name }}
-          cargo make --env APP_VERSION=${{ inputs.build_name }} --profile production-windows-x86 code_generation
-          cargo make --env APP_VERSION=${{ inputs.build_name }} --profile production-windows-x86 appflowy
-          dart ./scripts/flutter_release_build/build_flowy.dart include-directives . ${{ inputs.build_name }}
-
-      # The Windows flutter-build runs through duckscript `exec cmd.exe /c flutter build`,
-      # which does NOT propagate a non-zero exit code, and `copy-to-product-windows`'s
-      # `glob_cp` silently copies nothing when its source glob matches no files. So a
-      # failed `flutter build windows` makes the step above go green while producing no
-      # app output, and the failure only surfaces later as a cryptic "directory is
-      # invalid" in the Copy step. This step prints the real build/output tree and fails
-      # loudly here, right after the build, with a pointer to the actual error.
-      - name: Diagnose Windows build output
-        run: |
-          Write-Host "===== flutter build\windows tree ====="
-          if (Test-Path "frontend\appflowy_flutter\build\windows") {
-            Get-ChildItem -Recurse -Directory "frontend\appflowy_flutter\build\windows" | Select-Object -ExpandProperty FullName
-          } else {
-            Write-Host "build\windows does NOT exist - flutter build windows produced no output"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter build windows --release --no-pub "--build-name=$env:BUILD_VERSION" `
+            "--dart-define-from-file=$env:RUNNER_TEMP\client-defines.json" *> "$env:RUNNER_TEMP\flutter-build.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Flutter Windows release compilation failed' }
+          $source = 'build\windows\x64\runner\Release'
+          foreach ($file in 'AppFlowy.exe', 'dart_ffi.dll', 'super_native_extensions.dll') {
+            if (!(Test-Path -Path "$source\$file" -PathType Leaf)) {
+              throw "Missing required Windows release file $file"
+            }
           }
-          Write-Host "===== product tree ($env:WINDOWS_APP_RELEASE_PATH) ====="
-          if (Test-Path "$env:WINDOWS_APP_RELEASE_PATH") {
-            Get-ChildItem -Recurse "$env:WINDOWS_APP_RELEASE_PATH" | Select-Object -ExpandProperty FullName
-          } else {
-            Write-Host "$env:WINDOWS_APP_RELEASE_PATH does NOT exist"
-          }
-          $expected = "$env:WINDOWS_APP_RELEASE_PATH\AppFlowy"
-          if (-not (Test-Path $expected)) {
-            Write-Error "Expected app output directory '$expected' was not created. 'flutter build windows' or the copy-to-product-windows cargo-make task failed silently - check the 'Build Windows app' logs above for the real flutter build error."
-            exit 1
-          }
-          Write-Host "OK: $expected exists"
+          $output = Join-Path $env:GITHUB_WORKSPACE $env:WINDOWS_APP_RELEASE_PATH
+          New-Item -ItemType Directory -Path $output | Out-Null
+          Copy-Item -Recurse $source "$output\AppFlowy"
 
       - name: Copy Visual C++ redistributables
         run: |
@@ -211,11 +107,16 @@ jobs:
           Copy-Item "C:\Windows\System32\vcruntime140.dll" "${{ env.WINDOWS_APP_RELEASE_PATH }}\AppFlowy\"
           Copy-Item "C:\Windows\System32\vcruntime140_1.dll" "${{ env.WINDOWS_APP_RELEASE_PATH }}\AppFlowy\"
 
+      - name: Check release payload
+        run: |
+          python -I -B .github/scripts/verify_release_payload.py --directory "$env:WINDOWS_APP_RELEASE_PATH\AppFlowy"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Verify Windows update compatibility
         run: |
-          python -m pip install -r .builder/scripts/requirements-update-validation.txt
+          python -m pip install -r scripts/requirements-update-validation.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python .builder/scripts/verify_native_update.py windows-bundle `
+          python scripts/verify_native_update.py windows-bundle `
             --executable "$env:WINDOWS_APP_RELEASE_PATH\AppFlowy\AppFlowy.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -241,7 +142,7 @@ jobs:
 
       - name: Verify packaged Windows PDFs
         run: |
-          python .builder/scripts/verify_windows_pdf.py release `
+          python scripts/verify_windows_pdf.py release `
             --zip "$env:WINDOWS_APP_RELEASE_PATH\$env:WINDOWS_ZIP_NAME" `
             --installer "$env:WINDOWS_APP_RELEASE_PATH\Output\$env:WINDOWS_INSTALLER_NAME.exe" `
             --output "$env:RUNNER_TEMP\windows-pdf-release"
@@ -265,26 +166,19 @@ jobs:
       - name: Upload EXE to Release
         if: inputs.upload_url != ''
         shell: bash
+        env:
+          UPLOAD_URL: ${{ inputs.upload_url }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          filename="${{ env.WINDOWS_INSTALLER_NAME }}.exe"
-          filepath="${{ env.WINDOWS_APP_RELEASE_PATH }}/Output/$filename"
-
-          # URL encode the filename
-          encoded_filename=$(echo -n "$filename" | jq -sRr @uri)
-
-          # Remove the {?name,label} template from upload URL if present
-          upload_url=$(echo "${{ inputs.upload_url }}" | sed 's/{[^}]*}//g')
-
-          echo "Uploading $filename to release..."
-
-          curl -L \
-            -X POST \
-            -H "Accept: application/vnd.github.v3+json" \
-            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+          filename="$WINDOWS_INSTALLER_NAME.exe"
+          filepath="${WINDOWS_APP_RELEASE_PATH//\\//}/Output/$filename"
+          encoded_filename=$(jq -nr --arg name "$filename" '$name | @uri')
+          curl --fail-with-body --location \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
             -H "Content-Type: application/octet-stream" \
-            --data-binary @"$filepath" \
-            "${upload_url}?name=${encoded_filename}" \
-            --fail-with-body
+            --data-binary "@$filepath" \
+            "${UPLOAD_URL%%\{*}?name=$encoded_filename"
 
       - name: Upload ZIP
         uses: actions/upload-artifact@v4
@@ -295,23 +189,16 @@ jobs:
       - name: Upload ZIP to Release
         if: inputs.upload_url != ''
         shell: bash
+        env:
+          UPLOAD_URL: ${{ inputs.upload_url }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          filename="${{ env.WINDOWS_ZIP_NAME }}"
-          filepath="${{ env.WINDOWS_APP_RELEASE_PATH }}/$filename"
-
-          # URL encode the filename
-          encoded_filename=$(echo -n "$filename" | jq -sRr @uri)
-
-          # Remove the {?name,label} template from upload URL if present
-          upload_url=$(echo "${{ inputs.upload_url }}" | sed 's/{[^}]*}//g')
-
-          echo "Uploading $filename to release..."
-
-          curl -L \
-            -X POST \
-            -H "Accept: application/vnd.github.v3+json" \
-            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+          filename="$WINDOWS_ZIP_NAME"
+          filepath="${WINDOWS_APP_RELEASE_PATH//\\//}/$filename"
+          encoded_filename=$(jq -nr --arg name "$filename" '$name | @uri')
+          curl --fail-with-body --location \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
             -H "Content-Type: application/octet-stream" \
-            --data-binary @"$filepath" \
-            "${upload_url}?name=${encoded_filename}" \
-            --fail-with-body
+            --data-binary "@$filepath" \
+            "${UPLOAD_URL%%\{*}?name=$encoded_filename"
