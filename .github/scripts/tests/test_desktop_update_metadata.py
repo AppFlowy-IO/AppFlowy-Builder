@@ -54,6 +54,7 @@ class ReleaseChecks(unittest.TestCase):
                 self.assertNotRegex(path.read_text().lower(), r"private_repo_token|admin_github_token|"
                                     r"appflowy-premium|rust-cache|cargo make|git-credentials|rust-toolchain")
         self.assertIn("github.run_attempt == 1", jobs["prepare"]["if"])
+        self.assertIn("github.ref == 'refs/heads/main'", jobs["prepare"]["if"])
         activate = jobs["publish"]
         self.assertIn("needs.prepare.result == 'success'", activate["if"])
         for target in ("linux", "android", "ios", "macos", "windows"):

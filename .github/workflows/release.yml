@@ -16,7 +16,9 @@ permissions:
 jobs:
   prepare:
     name: Prepare release
-    if: github.repository == 'AppFlowy-IO/AppFlowy-Builder' && github.run_attempt == 1
+    if: >-
+      github.repository == 'AppFlowy-IO/AppFlowy-Builder' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
