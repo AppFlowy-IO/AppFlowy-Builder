@@ -34,6 +34,39 @@ def script(platform, name):
 
 
 class PlatformWorkflows(unittest.TestCase):
+    def test_release_variables_are_resolved_by_each_workflow(self):
+        source = (GITHUB / "actions/release-input/action.yml").read_text()
+        self.assertNotRegex(source, r"\bvars\s*[.\[]")
+        action = yaml.safe_load(source)
+        steps = {s["id"]: s for s in action["runs"]["steps"] if "id" in s}
+        self.assertEqual(steps["connect"]["with"]["oauth-client-id"], "${{ inputs.ts_client_id }}")
+        self.assertEqual(steps["connect"]["with"]["audience"], "${{ inputs.ts_audience }}")
+        self.assertEqual(steps["claim"]["env"]["BUILDER_BUNDLE_ORIGIN"], "${{ inputs.bundle_origin }}")
+
+        prepare = yaml.safe_load((GITHUB / "workflows/release.yml").read_text())["jobs"]["prepare"]
+        callers = {"manifest": prepare["steps"][1], **{p: platform_steps(p)[1] for p in PLATFORMS}}
+        for name, step in callers.items():
+            with self.subTest(caller=name):
+                self.assertEqual(step["uses"], "./.github/actions/release-input")
+                for field in ("ts_client_id", "ts_audience", "bundle_origin"):
+                    self.assertTrue(action["inputs"][field]["required"])
+                    self.assertEqual(step["with"][field], "${{ vars.BUILDER_" + field.upper() + " }}")
+
+    def test_pull_request_loads_action_without_private_access(self):
+        workflow = yaml.safe_load((GITHUB / "workflows/test-release-inputs.yml").read_text())
+        self.assertEqual(set(workflow[True]), {"pull_request"})
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        smoke, = [s for s in workflow["jobs"]["contracts"]["steps"]
+                  if s.get("uses") == "./.github/actions/release-input"]
+        self.assertNotIn("${{", str(smoke))
+        action = yaml.safe_load((GITHUB / "actions/release-input/action.yml").read_text())
+        required = {k for k, v in action["inputs"].items() if v["required"]}
+        self.assertEqual(set(smoke["with"]), required)
+        _, connect, claim, disconnect = action["runs"]["steps"]
+        self.assertEqual(connect["if"], "github.event_name == 'workflow_dispatch'")
+        self.assertEqual(claim["if"], "steps.connect.outcome == 'success'")
+        self.assertEqual(disconnect["if"], "always() && steps.connect.outcome == 'success'")
+
     def test_only_builder_is_checked_out_and_release_input_is_verified_first(self):
         for platform, target in PLATFORMS.items():
             with self.subTest(platform=platform):
