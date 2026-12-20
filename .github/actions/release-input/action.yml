@@ -1,6 +1,15 @@
 name: Receive verified release input
 description: Download one release input, terminate the private connection and leave no archive
 inputs:
+  ts_client_id:
+    required: true
+    description: Tailscale federated identity client ID
+  ts_audience:
+    required: true
+    description: Tailscale OIDC audience
+  bundle_origin:
+    required: true
+    description: HTTPS origin of the private release service
   target:
     required: true
     description: manifest or one release platform
@@ -50,20 +59,23 @@ runs:
     - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
       with:
         python-version: '3.12'
+    # PR checks exercise the action metadata without connecting to the tailnet.
     - id: connect
+      if: github.event_name == 'workflow_dispatch'
       uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
       with:
-        oauth-client-id: ${{ vars.BUILDER_TS_CLIENT_ID }}
-        audience: ${{ vars.BUILDER_TS_AUDIENCE }}
+        oauth-client-id: ${{ inputs.ts_client_id }}
+        audience: ${{ inputs.ts_audience }}
         tags: tag:builder
         args: --shields-up
         use-cache: false
         log-mode: quiet
     - name: Claim the selected input
+      if: steps.connect.outcome == 'success'
       shell: bash
       id: claim
       env:
-        BUILDER_BUNDLE_ORIGIN: ${{ vars.BUILDER_BUNDLE_ORIGIN }}
+        BUILDER_BUNDLE_ORIGIN: ${{ inputs.bundle_origin }}
         RELEASE_TARGET: ${{ inputs.target }}
         BUNDLE_ID: ${{ inputs.bundle }}
         RELEASE_VERSION: ${{ inputs.version }}
