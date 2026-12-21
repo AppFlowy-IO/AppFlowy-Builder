@@ -23,6 +23,7 @@ With Python 3.12 and PyYAML, run the release input checks locally.
 ```sh
 python3 -B -m unittest discover -s .github/scripts/tests -p 'test_desktop_update_metadata.py'
 python3 -B -m unittest discover -s .github/scripts/tests -p 'test_prebuilt_platforms.py'
+python3 -B -m unittest discover -s .github/scripts/tests -p 'test_*_release.py'
 ```
 
 The private controller tests the policy generator on the exact Desktop commit.

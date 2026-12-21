@@ -134,34 +134,40 @@ jobs:
           IOS_WIDGET_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_WIDGET_PROVISION_PROFILE_BASE64 }}
           IOS_SHARE_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_SHARE_PROVISION_PROFILE_BASE64 }}
           IOS_KEYCHAIN_PASSWORD: ${{ secrets.IOS_KEYCHAIN_PASSWORD }}
+        shell: bash
         run: |
-          # create variables
-          CERTIFICATE_PATH=$RUNNER_TEMP/build_certificate.p12
-          PP_PATH=$RUNNER_TEMP/build_pp.mobileprovision
-          WPP_PATH=$RUNNER_TEMP/build_wpp.mobileprovision
-          SPP_PATH=$RUNNER_TEMP/build_spp.mobileprovision
-          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
+          set -euo pipefail
+          umask 077
+          CERTIFICATE_PATH="$RUNNER_TEMP/build_certificate.p12"
+          PP_PATH="$RUNNER_TEMP/build_pp.mobileprovision"
+          WPP_PATH="$RUNNER_TEMP/build_wpp.mobileprovision"
+          SPP_PATH="$RUNNER_TEMP/build_spp.mobileprovision"
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
 
-          # import certificate and provisioning profile from secrets
-          echo -n "$IOS_CERTIFICATE_BASE64" | base64 --decode -o $CERTIFICATE_PATH
-          echo -n "$IOS_PROVISION_PROFILE_BASE64" | base64 --decode -o $PP_PATH
-          echo -n "$IOS_WIDGET_PROVISION_PROFILE_BASE64" | base64 --decode -o $WPP_PATH
-          echo -n "$IOS_SHARE_PROVISION_PROFILE_BASE64" | base64 --decode -o $SPP_PATH
+          printf '%s' "$IOS_CERTIFICATE_BASE64" | base64 --decode > "$CERTIFICATE_PATH"
+          printf '%s' "$IOS_PROVISION_PROFILE_BASE64" | base64 --decode > "$PP_PATH"
+          printf '%s' "$IOS_WIDGET_PROVISION_PROFILE_BASE64" | base64 --decode > "$WPP_PATH"
+          printf '%s' "$IOS_SHARE_PROVISION_PROFILE_BASE64" | base64 --decode > "$SPP_PATH"
 
-          # create temporary keychain
-          security create-keychain -p "$IOS_KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
-          security set-keychain-settings -lut 21600 $KEYCHAIN_PATH
-          security unlock-keychain -p "$IOS_KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
+          security create-keychain -p "$IOS_KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$IOS_KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERTIFICATE_PATH" -P "$P12_PASSWORD" -T /usr/bin/codesign -f pkcs12 -k "$KEYCHAIN_PATH"
+          # Xcode re-signs during export without an interactive keychain prompt.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$IOS_KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" > /dev/null 2>&1 || {
+            echo "::error::Cannot enable noninteractive iOS signing. Check the certificate and private key."
+            exit 1
+          }
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
 
-          # import certificate to keychain
-          security import $CERTIFICATE_PATH -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
-          security list-keychain -d user -s $KEYCHAIN_PATH
-
-          # apply provisioning profile
-          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-          cp $PP_PATH ~/Library/MobileDevice/Provisioning\ Profiles
-          cp $WPP_PATH ~/Library/MobileDevice/Provisioning\ Profiles
-          cp $SPP_PATH ~/Library/MobileDevice/Provisioning\ Profiles
+          # Flutter looks in Xcode's UserData directory. Keep the legacy
+          # location used by the existing archive step available as well.
+          for profiles in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" \
+                          "$HOME/Library/MobileDevice/Provisioning Profiles"; do
+            mkdir -p "$profiles"
+            cp "$PP_PATH" "$WPP_PATH" "$SPP_PATH" "$profiles/"
+          done
 
       - name: Build and export signed IPA
         working-directory: frontend/appflowy_flutter
@@ -171,15 +177,10 @@ jobs:
           flutter build ipa --release --no-pub --build-name="$BUILD_VERSION" --build-number="$BUILD_NUMBER" \
             --dart-define-from-file="$RUNNER_TEMP/client-defines.json" \
             --split-debug-info=./debug_info --obfuscate >"$RUNNER_TEMP/flutter-build.log" 2>&1 || {
-            echo "::error::Flutter ios release compilation failed"
+            echo "::error::Flutter iOS release compilation failed"
             exit 1
           }
-          # Flutter can return success after archive creation but fail IPA export.
-          shopt -s nullglob
-          packages=(build/ios/ipa/*.ipa)
-          [[ ${#packages[@]} == 1 && -s "${packages[0]}" ]]
-          mkdir -p build/ios/distribution
-          mv "${packages[0]}" "build/ios/distribution/AppFlowy-$BUILD_VERSION.ipa"
+          python -I -B "$GITHUB_WORKSPACE/.github/scripts/export_ipa.py"
 
       - name: Check release payload
         run: |

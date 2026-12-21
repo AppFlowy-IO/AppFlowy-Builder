@@ -28,3 +28,4 @@ jobs:
       - run: |
           python -B -m unittest discover -s .github/scripts/tests -p 'test_desktop_update_metadata.py'
           python -B -m unittest discover -s .github/scripts/tests -p 'test_prebuilt_platforms.py'
+          python -B -m unittest discover -s .github/scripts/tests -p 'test_*_release.py'

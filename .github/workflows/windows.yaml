@@ -82,6 +82,13 @@ jobs:
 
       - name: Build Windows app
         working-directory: frontend/appflowy_flutter
+        env:
+          # Pub checks out the entire plugin repository. Keep paths short for
+          # build tools and let Git handle files that still exceed MAX_PATH.
+          PUB_CACHE: ${{ runner.temp }}\pub
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.longpaths
+          GIT_CONFIG_VALUE_0: 'true'
         run: |
           $ErrorActionPreference = 'Stop'
           Copy-Item "$env:GITHUB_WORKSPACE\scripts\update_keys\windows-dsa.pem" dsa_pub.pem

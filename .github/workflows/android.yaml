@@ -127,20 +127,11 @@ jobs:
         working-directory: frontend/appflowy_flutter
         shell: bash
         run: |
-          case "$BUILD_TYPE" in
-            apk|appbundle) formats=("$BUILD_TYPE") ;;
-            both) formats=(apk appbundle) ;;
-            *) echo "Invalid Android release format" >&2; exit 1 ;;
-          esac
-          for format in "${formats[@]}"; do
-            flutter build "$format" --release --no-pub --target-platform android-arm64 \
-              --build-name "$BUILD_VERSION" --build-number "$BUILD_NUMBER" \
-              --dart-define-from-file="$RUNNER_TEMP/client-defines.json" \
-              --split-debug-info=./debug_info --obfuscate >"$RUNNER_TEMP/flutter-build.log" 2>&1 || {
-              echo "::error::Flutter android release compilation failed"
-              exit 1
-            }
-          done
+          python -I -B "$GITHUB_WORKSPACE/.github/scripts/build_android.py" "$BUILD_TYPE" \
+            --release --no-pub --target-platform android-arm64 \
+            --build-name "$BUILD_VERSION" --build-number "$BUILD_NUMBER" \
+            --dart-define-from-file="$RUNNER_TEMP/client-defines.json" \
+            --split-debug-info=./debug_info --obfuscate
 
       - name: Remove Android signing material
         if: always()
