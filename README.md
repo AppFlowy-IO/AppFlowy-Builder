@@ -40,8 +40,9 @@ To build for iOS, set the following secrets in your repository:
 - `P12_PASSWORD`
 
 The signing identity must support App Store distribution. Supply profiles for the
-app, widget and share extension from the same team. If Flutter creates an archive
-without an IPA, Builder retries export from that archive with the three profiles.
+app, widget and share extension from the same team. Builder uses those profiles
+to sign the staged Release targets and export the archive. If Flutter creates an
+archive without an IPA, Builder retries export from that archive.
 Only a signed IPA passes the upload checks. Archives and raw signing logs stay
 on the runner.
 
@@ -55,6 +56,8 @@ To build for Android, set the following secrets:
 - `ANDROID_UPLOAD_KEYSTORE_KEY_PASSWORD`
 - `ANDROID_UPLOAD_KEYSTORE_STORE_PASSWORD`
 
+Flutter regenerates the Android plugin list in release mode so the Java code
+matches Gradle's runtime dependencies. Packaging stops if the lockfile changes.
 Builder reports the failed format and recognized Gradle errors without exposing
 the compiler log. A transient download or daemon failure retries that format once.
 

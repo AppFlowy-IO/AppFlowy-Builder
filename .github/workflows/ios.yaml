@@ -174,13 +174,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          flutter build ipa --release --no-pub --build-name="$BUILD_VERSION" --build-number="$BUILD_NUMBER" \
+          python -I -B "$GITHUB_WORKSPACE/.github/scripts/export_ipa.py" \
+            --release --no-pub --build-name="$BUILD_VERSION" --build-number="$BUILD_NUMBER" \
             --dart-define-from-file="$RUNNER_TEMP/client-defines.json" \
-            --split-debug-info=./debug_info --obfuscate >"$RUNNER_TEMP/flutter-build.log" 2>&1 || {
-            echo "::error::Flutter iOS release compilation failed"
-            exit 1
-          }
-          python -I -B "$GITHUB_WORKSPACE/.github/scripts/export_ipa.py"
+            --split-debug-info=./debug_info --obfuscate
 
       - name: Check release payload
         run: |
