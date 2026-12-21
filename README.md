@@ -39,6 +39,12 @@ To build for iOS, set the following secrets in your repository:
 - `IOS_SHARE_PROVISION_PROFILE_BASE64`
 - `P12_PASSWORD`
 
+The signing identity must support App Store distribution. Supply profiles for the
+app, widget and share extension from the same team. If Flutter creates an archive
+without an IPA, Builder retries export from that archive with the three profiles.
+Only a signed IPA passes the upload checks. Archives and raw signing logs stay
+on the runner.
+
 For instructions on creating these secrets, refer to [GitHub's guide on deploying Xcode applications](https://docs.github.com/en/actions/deployment/deploying-xcode-applications/installing-an-apple-certificate-on-macos-runners-for-xcode-development).
 
 ### Requirements for Android
@@ -48,6 +54,9 @@ To build for Android, set the following secrets:
 - `ANDROID_UPLOAD_KEYSTORE_BASE64`
 - `ANDROID_UPLOAD_KEYSTORE_KEY_PASSWORD`
 - `ANDROID_UPLOAD_KEYSTORE_STORE_PASSWORD`
+
+Builder reports the failed format and recognized Gradle errors without exposing
+the compiler log. A transient download or daemon failure retries that format once.
 
 For instructions on creating these secrets, see [Flutter's deployment guide for Android](https://docs.flutter.dev/deployment/android#sign-the-app).
 

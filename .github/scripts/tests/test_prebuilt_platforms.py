@@ -102,22 +102,14 @@ class PlatformWorkflows(unittest.TestCase):
                 self.assertEqual(set(caller["with"]), set(contract["inputs"]))
                 self.assertEqual(caller["uses"], f"./.github/workflows/{platform}.yaml")
 
-    def test_ios_archive_without_ipa_cannot_be_published(self):
-        build = script("ios", "Build and export signed IPA")
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            ipa = root / "build/ios/ipa/Runner.ipa"
-            ipa.parent.mkdir(parents=True)
-            # A stub command exercises the same nullglob guard as the release step.
-            def export():
-                return subprocess.run(["bash", "-c", "flutter() { return 0; }\n" + build],
-                                      cwd=root, capture_output=True,
-                                      env={**os.environ, "BUILD_VERSION": "1.2.3",
-                                           "BUILD_NUMBER": "2", "RUNNER_TEMP": temp})
-            self.assertNotEqual(export().returncode, 0)
-            ipa.write_bytes(b"fixture")
-            self.assertEqual(export().returncode, 0)
-            self.assertTrue((root / "build/ios/distribution/AppFlowy-1.2.3.ipa").is_file())
+    def test_ios_only_the_staged_ipa_can_be_published(self):
+        upload, = [step for step in platform_steps("ios") if step.get("name") == "Upload IPA"]
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+        self.assertEqual(upload["with"]["path"],
+                         "frontend/appflowy_flutter/build/ios/distribution/AppFlowy-${{ inputs.build_name }}.ipa")
+        release = script("ios", "Upload IPA to Release")
+        self.assertIn('filename="AppFlowy-$BUILD_VERSION.ipa"', release)
+        self.assertNotIn(".xcarchive", release)
 
     def test_android_checks_every_requested_format_and_native_library(self):
         verify = script("android", "Verify Android 16 KB ELF alignment")
