@@ -17,14 +17,20 @@ class AndroidRelease(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="Android CI ")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        (self.root / "pubspec.lock").write_text("locked")
         workflow = yaml.safe_load((GITHUB / "workflows/android.yaml").read_text())
         self.step = next(s["run"] for s in workflow["jobs"]["build"]["steps"]
                          if s.get("name") == "Build AppFlowy")
         flutter = self.root / "flutter"
         flutter.write_text("""#!/bin/bash
 set -eu
-[[ "$1" == build && "$*" == *"--target-platform android-arm64"* ]]
+[[ "$1" == build && "$*" == *"--target-platform android-arm64"* && "$*" == *"--release"* ]]
 echo "$2" >> calls
+if [[ "$*" == *"--no-pub"* ]]; then
+    echo 'GeneratedPluginRegistrant.java: error: package dev.flutter.plugins.integration_test does not exist' >&2
+    exit 1
+fi
+if [[ -f change-lock ]]; then echo changed > pubspec.lock; fi
 echo 'private client value ::error::untrusted output' >&2
 if [[ "$2" == "$FAIL_FORMAT" ]]; then
     if [[ -f recover ]]; then exit 0; fi
@@ -47,9 +53,18 @@ fi
         return result, calls.read_text().splitlines() if calls.exists() else []
 
     def test_both_formats(self):
+        # pub get alone registers development plugins. Release builds must
+        # regenerate the Java registrant to match the Gradle classpath.
         result, calls = self.build("both")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, ["apk", "appbundle"])
+
+    def test_dependency_change_during_build_stops_packaging(self):
+        (self.root / "change-lock").touch()
+        result, calls = self.build("both")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pubspec.lock", result.stdout + result.stderr)
+        self.assertEqual(calls, ["apk"])
 
     def test_report_failed_format_and_task_without_raw_log(self):
         result, calls = self.build("both", "appbundle", "Execution failed for task ':app:signReleaseBundle'.")

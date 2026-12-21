@@ -1,5 +1,6 @@
 """Build the requested Android packages without publishing private build logs."""
 
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -16,7 +17,8 @@ TASK = re.compile(
 )
 TRANSIENT = re.compile(
     r"SocketTimeoutException|ConnectException|UnknownHostException|Connection reset|"
-    r"Received status code (?:429|502|503|504)\b|Gradle build daemon disappeared unexpectedly"
+    r"Received status code (?:429|502|503|504)\b|Gradle build daemon disappeared unexpectedly|"
+    r"Failed to download PDFium:"
 )
 
 
@@ -24,6 +26,9 @@ def failure(output):
     task = TASK.search(output)
     stage = task[1] if task else "Flutter/Gradle"
     for pattern, cause in (
+        (r"package dev\.flutter\.plugins\.integration_test does not exist", "stale development plugin registration"),
+        ("failed to strip debug symbols", "native library symbol stripping failed"),
+        ("Failed to download PDFium:", "PDFium download failed"),
         ("No space left on device", "runner disk full"),
         ("OutOfMemoryError|Java heap space", "insufficient build memory"),
         ("No matching client found for package", "Firebase package mismatch"),
@@ -41,11 +46,16 @@ def failure(output):
 def build(kind, flags):
     if kind not in {"apk", "appbundle", "both"}:
         raise SystemExit("Invalid Android release format")
+    # The workflow already verified this dependency graph with --enforce-lockfile.
+    lock = Path("pubspec.lock")
+    verified = lock.read_bytes()
     for target in (("apk", "appbundle") if kind == "both" else (kind,)):
         for attempt in (1, 2):
             print(f"Building Android {target} (attempt {attempt})", flush=True)
             result = subprocess.run(["flutter", "build", target, *flags], stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, errors="replace")
+            if not lock.is_file() or lock.read_bytes() != verified:
+                raise SystemExit("::error::Android build changed the verified pubspec.lock.")
             if result.returncode == 0:
                 break
             if attempt == 1 and TRANSIENT.search(result.stdout):

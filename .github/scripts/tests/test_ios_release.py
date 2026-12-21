@@ -31,11 +31,40 @@ class IOSRelease(unittest.TestCase):
         self.ipa.parent.mkdir()
         self.output = self.ios / "distribution/AppFlowy-1.2.3.ipa"
         self.options = self.root / "used.plist"
+        self.project = self.root / "ios/Runner.xcodeproj/project.pbxproj"
+        self.project.parent.mkdir(parents=True)
+        objects = {"project": {"targets": list(PROFILES)}}
+        for key, identifier in PROFILES.items():
+            product = "application" if key == "pp" else "app-extension"
+            objects[key] = {"isa": "PBXNativeTarget", "productType": "com.apple.product-type." + product,
+                            "buildConfigurationList": key + "-configs"}
+            objects[key + "-configs"] = {"buildConfigurations": [key + "-Debug", key + "-Release"]}
+            for config in ("Debug", "Release"):
+                objects[key + "-" + config] = {
+                    "name": config,
+                    "buildSettings": {"PRODUCT_BUNDLE_IDENTIFIER": identifier, "CODE_SIGN_STYLE": "Automatic",
+                                      "CODE_SIGN_IDENTITY": "Apple Development", "CODE_SIGN_ENTITLEMENTS": key},
+                }
+        self.project.write_bytes(plistlib.dumps({"rootObject": "project", "objects": objects}))
         with zipfile.ZipFile(self.root / "fixture.ipa", "w") as ipa:
             ipa.writestr("Payload/Fixture App.app/Info.plist", b"fixture")
         for key, identifier in PROFILES.items():
             self.profile(key, identifier)
-        self.stub("flutter", 'echo "sensitive compiler output"; exit "${FLUTTER_STATUS:-0}"')
+        self.stub("plutil", """
+            [[ "$1 $2 $3 $4" == "-convert xml1 -o -" ]]
+            cat "$5"
+        """)
+        self.stub("flutter", """
+            [[ "$1 $2" == "build ipa" ]]
+            for arg in "$@"; do
+                if [[ "$arg" == --export-options-plist=* ]]; then
+                    cp "${arg#*=}" "$RUNNER_TEMP/flutter-options.plist"
+                fi
+            done
+            cp ios/Runner.xcodeproj/project.pbxproj "$RUNNER_TEMP/archive-project.plist"
+            echo "sensitive compiler output ${COMPILER_ERROR:-}"
+            exit "${FLUTTER_STATUS:-0}"
+        """)
         self.stub("security", """
             [[ "$1 $2 $3" == "cms -D -i" ]]
             cat "$4"
@@ -92,9 +121,21 @@ class IOSRelease(unittest.TestCase):
         self.ipa.write_bytes((self.root / "fixture.ipa").read_bytes())
         self.build()
         self.assertFalse(self.options.exists())
+        profiles = plistlib.loads((self.root / "flutter-options.plist").read_bytes())["provisioningProfiles"]
+        objects = plistlib.loads((self.root / "archive-project.plist").read_bytes())["objects"]
+        for key, identifier in PROFILES.items():
+            settings = objects[key + "-Release"]["buildSettings"]
+            self.assertEqual(settings["CODE_SIGN_STYLE"], "Manual")
+            self.assertEqual(settings["DEVELOPMENT_TEAM"], "TEAM")
+            self.assertEqual(settings["CODE_SIGN_IDENTITY"], "Apple Distribution")
+            self.assertEqual(settings["CODE_SIGN_IDENTITY[sdk=iphoneos*]"], "Apple Distribution")
+            self.assertEqual(settings["PROVISIONING_PROFILE_SPECIFIER"], profiles[identifier])
+            self.assertEqual(settings["CODE_SIGN_ENTITLEMENTS"], key)
+            self.assertEqual(objects[key + "-Debug"]["buildSettings"]["CODE_SIGN_STYLE"], "Automatic")
 
     def test_archive_only_exports_all_three_targets(self):
         self.build()
+        self.assertEqual(self.options.read_bytes(), (self.root / "flutter-options.plist").read_bytes())
         options = plistlib.loads(self.options.read_bytes())
         self.assertEqual(options["method"], "app-store-connect")
         self.assertEqual(options["signingStyle"], "manual")
@@ -120,6 +161,9 @@ class IOSRelease(unittest.TestCase):
         self.assertFalse(self.options.exists())
 
     def test_invalid_profiles_fail_before_export(self):
+        original = self.project.read_bytes()
+        self.profile("spp", "com.example.sensitive.other")
+        self.build("Release targets")
         self.profile("spp", PROFILES["pp"])
         self.build("provisioning profile")
         self.profile("spp", PROFILES["spp"], team="OTHER")
@@ -129,9 +173,13 @@ class IOSRelease(unittest.TestCase):
         (self.root / "build_spp.mobileprovision").write_bytes(b"<?xml version='1.0'?><plist>sensitive")
         self.build("provisioning profile")
         self.assertFalse(self.options.exists())
+        self.assertFalse((self.root / "archive-project.plist").exists())
+        self.assertEqual(self.project.read_bytes(), original)
 
     def test_failed_build_or_export_never_stages_an_ipa(self):
         self.build("compilation failed", FLUTTER_STATUS="1")
+        self.build("App Store provisioning profiles", FLUTTER_STATUS="1",
+                   COMPILER_ERROR="Provisioning profile mismatch for com.example.sensitive")
         self.assertFalse(self.options.exists())
         self.build("signing certificate", EXPORT_STATUS="1")
         self.build("exactly one nonempty IPA", SKIP_IPA="1")

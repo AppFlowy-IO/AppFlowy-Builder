@@ -127,8 +127,10 @@ jobs:
         working-directory: frontend/appflowy_flutter
         shell: bash
         run: |
+          # Flutter must regenerate the Android plugin registrant in release
+          # mode. The earlier pub get includes development-only plugins.
           python -I -B "$GITHUB_WORKSPACE/.github/scripts/build_android.py" "$BUILD_TYPE" \
-            --release --no-pub --target-platform android-arm64 \
+            --release --pub --target-platform android-arm64 \
             --build-name "$BUILD_VERSION" --build-number "$BUILD_NUMBER" \
             --dart-define-from-file="$RUNNER_TEMP/client-defines.json" \
             --split-debug-info=./debug_info --obfuscate
