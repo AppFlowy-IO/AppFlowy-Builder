@@ -102,14 +102,33 @@ class PlatformWorkflows(unittest.TestCase):
                 self.assertEqual(set(caller["with"]), set(contract["inputs"]))
                 self.assertEqual(caller["uses"], f"./.github/workflows/{platform}.yaml")
 
-    def test_ios_only_the_staged_ipa_can_be_published(self):
+    def test_ios_release_uploads_only_the_staged_ipa_and_archive_zip(self):
         upload, = [step for step in platform_steps("ios") if step.get("name") == "Upload IPA"]
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
         self.assertEqual(upload["with"]["path"],
                          "frontend/appflowy_flutter/build/ios/distribution/AppFlowy-${{ inputs.build_name }}.ipa")
-        release = script("ios", "Upload IPA to Release")
-        self.assertIn('filename="AppFlowy-$BUILD_VERSION.ipa"', release)
-        self.assertNotIn(".xcarchive", release)
+        release = script("ios", "Upload IPA and Xcode archive to Release")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staged = root / "frontend/appflowy_flutter/build/ios/distribution"
+            staged.mkdir(parents=True)
+            filenames = ["AppFlowy-1.2.3.ipa", "AppFlowy-1.2.3.xcarchive.zip"]
+            for name in [*filenames, "signing.log"]:
+                (staged / name).touch()
+            curl = root / "curl"
+            curl.write_text("""#!/bin/bash
+set -eu
+while [[ "$1" != "--data-binary" ]]; do shift; done
+[[ "$2" == @frontend/appflowy_flutter/build/ios/distribution/* && -f "${2#@}" ]]
+[[ "$3" == "https://example.invalid/uploads?name=${2##*/}" ]]
+echo "${2##*/}"
+""")
+            curl.chmod(0o755)
+            env = dict(PATH=f"{root}:{os.environ['PATH']}", BUILD_VERSION="1.2.3",
+                       UPLOAD_URL="https://example.invalid/uploads{?name,label}", GH_TOKEN="fixture")
+            result = subprocess.run(["bash", "-c", release], cwd=root, env=env,
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.splitlines(), filenames)
 
     def test_android_checks_every_requested_format_and_native_library(self):
         verify = script("android", "Verify Android 16 KB ELF alignment")

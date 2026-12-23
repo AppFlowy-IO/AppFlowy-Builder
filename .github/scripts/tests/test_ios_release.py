@@ -1,5 +1,6 @@
 """Exercise the iOS release step with synthetic profiles, archives and Xcode tools."""
 
+import datetime
 import os
 from pathlib import Path
 import plistlib
@@ -26,10 +27,24 @@ class IOSRelease(unittest.TestCase):
         self.root = Path(temp.name)
         self.ios = self.root / "build/ios"
         self.archive = self.ios / "archive/Fixture App.xcarchive"
-        self.archive.mkdir(parents=True)
+        self.app = self.archive / "Products/Applications/Fixture App.app"
+        self.app.mkdir(parents=True)
+        version = dict(CFBundleIdentifier=PROFILES["pp"], CFBundleShortVersionString="1.2.3", CFBundleVersion="2")
+        properties = dict(version, Team="TEAM", ApplicationPath="Applications/Fixture App.app")
+        metadata = dict(ArchiveVersion=2, ApplicationProperties=properties, Distributions=["sensitive"],
+                        Name="Fixture App", SchemeName="Runner", CreationDate=datetime.datetime(2026, 1, 1))
+        (self.archive / "Info.plist").write_bytes(plistlib.dumps(metadata))
+        (self.app / "Info.plist").write_bytes(plistlib.dumps(version))
+        (self.app / "Runner").write_bytes(b"archived executable")
+        (self.app / "Runner").chmod(0o755)
+        symbols = self.archive / "dSYMs/Runner.app.dSYM/Contents/Resources/DWARF"
+        symbols.mkdir(parents=True)
+        (symbols / "Runner").write_bytes(b"private symbols")
+        (self.archive / "signing.log").write_text("private log")
         self.ipa = self.ios / "ipa/Fixture App.ipa"
         self.ipa.parent.mkdir()
         self.output = self.ios / "distribution/AppFlowy-1.2.3.ipa"
+        self.archive_zip = self.output.with_suffix(".xcarchive.zip")
         self.options = self.root / "used.plist"
         self.project = self.root / "ios/Runner.xcodeproj/project.pbxproj"
         self.project.parent.mkdir(parents=True)
@@ -47,7 +62,8 @@ class IOSRelease(unittest.TestCase):
                 }
         self.project.write_bytes(plistlib.dumps({"rootObject": "project", "objects": objects}))
         with zipfile.ZipFile(self.root / "fixture.ipa", "w") as ipa:
-            ipa.writestr("Payload/Fixture App.app/Info.plist", b"fixture")
+            ipa.writestr("Payload/Fixture App.app/Info.plist", plistlib.dumps(version))
+            ipa.writestr("Payload/Fixture App.app/Runner", b"exported executable")
         for key, identifier in PROFILES.items():
             self.profile(key, identifier)
         self.stub("plutil", """
@@ -85,6 +101,9 @@ class IOSRelease(unittest.TestCase):
         self.stub("codesign", """
             [[ "$1" == --verify && -f "${!#}/Info.plist" ]]
             echo "sensitive signing log" >&2
+            if [[ "${!#}" == *.xcarchive/* ]]; then
+                exit "${ARCHIVE_SIGNATURE_STATUS:-0}"
+            fi
             exit "${SIGNATURE_STATUS:-0}"
         """)
         workflow = yaml.safe_load((GITHUB / "workflows/ios.yaml").read_text())
@@ -113,9 +132,19 @@ class IOSRelease(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, log)
             self.assertIn(error, log)
             self.assertFalse(self.output.exists())
+            self.assertFalse(self.archive_zip.exists())
         else:
             self.assertEqual(result.returncode, 0, log)
             self.assertEqual(self.output.read_bytes(), (self.root / "fixture.ipa").read_bytes())
+            with zipfile.ZipFile(self.archive_zip) as bundle:
+                prefix = "Runner.xcarchive/Products/Applications/Fixture App.app/"
+                self.assertCountEqual(bundle.namelist(), [
+                    "Runner.xcarchive/Info.plist", prefix + "Info.plist", prefix + "Runner",
+                ])
+                info = plistlib.loads(bundle.read("Runner.xcarchive/Info.plist"))
+                self.assertNotIn("Distributions", info)
+                self.assertEqual(bundle.read(prefix + "Runner"), b"archived executable")
+                self.assertTrue(bundle.getinfo(prefix + "Runner").external_attr >> 16 & 0o111)
 
     def test_flutter_ipa_needs_no_second_export(self):
         self.ipa.write_bytes((self.root / "fixture.ipa").read_bytes())
@@ -146,11 +175,31 @@ class IOSRelease(unittest.TestCase):
         self.assertEqual(options["provisioningProfiles"], {v: f"sensitive-{k}" for k, v in PROFILES.items()})
 
     def test_missing_or_multiple_archives_cannot_be_exported(self):
-        self.archive.rmdir()
+        saved = self.archive.rename(self.root / "saved")
         self.build("exactly one Xcode archive")
-        self.archive.mkdir()
+        self.ipa.write_bytes((self.root / "fixture.ipa").read_bytes())
+        self.build("exactly one Xcode archive")
+        saved.rename(self.archive)
         (self.archive.parent / "Other.xcarchive").mkdir()
         self.build("exactly one Xcode archive")
+
+    def test_archive_must_be_signed_and_match_the_export(self):
+        self.build("signature", ARCHIVE_SIGNATURE_STATUS="1")
+        info = self.app / "Info.plist"
+        values = plistlib.loads(info.read_bytes())
+        values["CFBundleVersion"] = "3"
+        info.write_bytes(plistlib.dumps(values))
+        self.build("matching IPA")
+
+    def test_rejects_private_files_and_links_inside_archived_product(self):
+        for name in ("Framework.dSYM", "private.p12", "client-defines.json", "Runner.symbols", "UUID.bcsymbolmap"):
+            with self.subTest(name=name):
+                file = self.app / name
+                file.write_bytes(b"sensitive")
+                self.build("Xcode archive")
+                file.unlink()
+        (self.app / "link").symlink_to(self.archive / "signing.log")
+        self.build("Xcode archive")
 
     def test_empty_or_multiple_flutter_packages_cannot_be_published(self):
         self.ipa.touch()

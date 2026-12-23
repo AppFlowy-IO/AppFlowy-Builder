@@ -190,21 +190,25 @@ jobs:
           path: frontend/appflowy_flutter/build/ios/distribution/AppFlowy-${{ inputs.build_name }}.ipa
           if-no-files-found: error
 
-      - name: Upload IPA to Release
+      - name: Upload IPA and Xcode archive to Release
         if: inputs.upload_url != ''
+        shell: bash
         env:
           UPLOAD_URL: ${{ inputs.upload_url }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          filename="AppFlowy-$BUILD_VERSION.ipa"
-          filepath="frontend/appflowy_flutter/build/ios/distribution/$filename"
-          encoded_filename=$(jq -nr --arg name "$filename" '$name | @uri')
-          curl --fail-with-body --location \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Content-Type: application/octet-stream" \
-            --data-binary "@$filepath" \
-            "${UPLOAD_URL%%\{*}?name=$encoded_filename"
+          set -euo pipefail
+          for suffix in ipa xcarchive.zip; do
+            filename="AppFlowy-$BUILD_VERSION.$suffix"
+            filepath="frontend/appflowy_flutter/build/ios/distribution/$filename"
+            encoded_filename=$(jq -nr --arg name "$filename" '$name | @uri')
+            curl --fail-with-body --location \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@$filepath" \
+              "${UPLOAD_URL%%\{*}?name=$encoded_filename"
+          done
 
       - name: Check for direct symbol upload
         id: symbols

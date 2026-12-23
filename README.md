@@ -43,8 +43,11 @@ The signing identity must support App Store distribution. Supply profiles for th
 app, widget and share extension from the same team. Builder uses those profiles
 to sign the staged Release targets and export the archive. If Flutter creates an
 archive without an IPA, Builder retries export from that archive.
-Only a signed IPA passes the upload checks. Archives and raw signing logs stay
-on the runner.
+The release requires a signed IPA and a matching signed Xcode archive.
+Download `AppFlowy-<version>.xcarchive.zip` from the Builder release and
+open the extracted `Runner.xcarchive` in Xcode Organizer. The ZIP contains
+the archive metadata and signed app, including its extensions. Debug symbols
+and signing logs stay out of the release. The Actions artifact remains the IPA.
 
 For instructions on creating these secrets, refer to [GitHub's guide on deploying Xcode applications](https://docs.github.com/en/actions/deployment/deploying-xcode-applications/installing-an-apple-certificate-on-macos-runners-for-xcode-development).
 
