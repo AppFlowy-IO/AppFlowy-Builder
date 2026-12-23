@@ -1,4 +1,4 @@
-"""Sign and export an iOS release using the same profiles for both steps."""
+"""Export a signed IPA and its Xcode archive without the debug symbols."""
 
 import os
 from pathlib import Path
@@ -8,6 +8,10 @@ import subprocess
 import sys
 import tempfile
 from xml.parsers.expat import ExpatError
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_release_payload import check_name
 
 
 def export_options(runner_temp):
@@ -104,17 +108,67 @@ def run_build(stage, command):
     raise SystemExit(f"::error::{stage} failed (exit {result.returncode}). {reason}")
 
 
-def export_archive(ios, options, work):
+def find_archive(ios):
     archives = list((ios / "archive").glob("*.xcarchive"))
     if len(archives) != 1 or archives[0].is_symlink() or not archives[0].is_dir():
-        raise SystemExit("::error::Flutter produced no IPA. Expected exactly one Xcode archive.")
+        raise SystemExit("::error::Expected exactly one Xcode archive.")
+    return archives[0].resolve()
+
+
+def export_archive(archive, options, work):
     print("Flutter produced only an archive. Exporting with the app, widget and share profiles.")
     destination = work / "ipa"
     run_build("Xcode IPA export", [
-        "xcodebuild", "-exportArchive", "-archivePath", archives[0].absolute(),
+        "xcodebuild", "-exportArchive", "-archivePath", archive,
         "-exportPath", destination, "-exportOptionsPlist", options,
     ])
     return list(destination.glob("*.ipa"))
+
+
+def verify_signature(app):
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", "-R=anchor apple generic", app],
+                   capture_output=True, check=True)
+
+
+def package_archive(archive, exported_app, signing, destination):
+    # Xcode can re-sign the export. Verify the archived product independently
+    # and keep the original bundle intact so Organizer can distribute it.
+    try:
+        app, = (archive / "Products/Applications").glob("*.app")
+        info = archive / "Info.plist"
+        if (app.resolve(strict=True) != app or not app.is_dir() or info.is_symlink()
+                or (app / "Info.plist").is_symlink()):
+            raise ValueError
+        metadata = plistlib.loads(info.read_bytes())
+        properties = metadata["ApplicationProperties"]
+        archived = plistlib.loads((app / "Info.plist").read_bytes())
+        exported = plistlib.loads((exported_app / "Info.plist").read_bytes())
+        if (properties["ApplicationPath"] != f"Applications/{app.name}"
+                or properties["Team"] != signing["teamID"]
+                or archived["CFBundleIdentifier"] not in signing["provisioningProfiles"]
+                or archived["CFBundleShortVersionString"] != os.environ["BUILD_VERSION"]
+                or archived["CFBundleVersion"] != os.environ["BUILD_NUMBER"]):
+            raise ValueError
+        for field in ("CFBundleIdentifier", "CFBundleShortVersionString", "CFBundleVersion"):
+            if not properties[field] == archived[field] == exported[field]:
+                raise ValueError
+        verify_signature(app)
+
+        # Include only the product and Xcode's archive metadata. dSYMs, build
+        # logs and local distribution history must stay on the runner.
+        public_fields = ("ArchiveVersion", "ApplicationProperties", "CreationDate", "Name", "SchemeName")
+        public_info = {key: metadata[key] for key in public_fields}
+        with zipfile.ZipFile(destination, "x", zipfile.ZIP_DEFLATED) as bundle:
+            bundle.writestr("Runner.xcarchive/Info.plist", plistlib.dumps(public_info))
+            for entry in app.rglob("*"):
+                if (entry.is_symlink() or not (entry.is_file() or entry.is_dir())
+                        or entry.name.casefold().endswith((".symbols", ".bcsymbolmap", ".debug.dylib"))):
+                    raise ValueError
+                path = entry.relative_to(archive).as_posix()
+                check_name(path)
+                bundle.write(entry, f"Runner.xcarchive/{path}")
+    except (AttributeError, KeyError, TypeError, ValueError, ExpatError, plistlib.InvalidFileException):
+        raise SystemExit("::error::Check the Xcode archive, its contents and matching IPA.") from None
 
 
 def build_ipa(flags):
@@ -129,7 +183,8 @@ def build_ipa(flags):
         run_build("Flutter iOS release compilation", [
             "flutter", "build", "ipa", f"--export-options-plist={options}", *flags,
         ])
-        packages = list((ios / "ipa").glob("*.ipa")) or export_archive(ios, options, work)
+        archive = find_archive(ios)
+        packages = list((ios / "ipa").glob("*.ipa")) or export_archive(archive, options, work)
         if (len(packages) != 1 or packages[0].is_symlink() or not packages[0].is_file()
                 or not packages[0].stat().st_size):
             raise SystemExit("::error::Expected exactly one nonempty IPA after iOS export.")
@@ -140,10 +195,12 @@ def build_ipa(flags):
         apps = list((work / "Payload").glob("*.app"))
         if len(apps) != 1 or apps[0].is_symlink() or not (apps[0] / "Info.plist").is_file():
             raise SystemExit("::error::Expected one application in the IPA payload.")
-        subprocess.run(["codesign", "--verify", "--deep", "--strict", "-R=anchor apple generic", apps[0]],
-                       capture_output=True, check=True)
+        verify_signature(apps[0])
+        archive_zip = work / "archive.zip"
+        package_archive(archive, apps[0], signing, archive_zip)
         destination = ios / "distribution" / f"AppFlowy-{os.environ['BUILD_VERSION']}.ipa"
         destination.parent.mkdir(exist_ok=True)
+        shutil.move(archive_zip, destination.with_suffix(".xcarchive.zip"))
         shutil.move(package, destination)
 
 
@@ -151,6 +208,6 @@ if __name__ == "__main__":
     try:
         build_ipa(sys.argv[1:])
     except subprocess.CalledProcessError:
-        raise SystemExit("::error::Unable to verify the exported IPA payload and code signature.") from None
+        raise SystemExit("::error::Unable to verify the iOS payload or code signature.") from None
     except OSError:
         raise SystemExit("::error::Check iOS export tools and release output directories.") from None
