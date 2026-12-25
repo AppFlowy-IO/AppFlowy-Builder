@@ -33,6 +33,8 @@ MAX_BYTES = 2 << 30
 VERSION = r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}"
 SOURCE = r"[0-9a-f]{40}"
 DIGEST = r"[0-9a-f]{64}"
+APP_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+PLATFORMS = {name.partition("-")[0] for name in LIBRARIES}
 BLOCKED = {"rust", "rust-lib", "cargokit", "cargo.toml", "cargo.lock", "target", "build", "node_modules",
            "test", "integration_test", "credentials.json", "service-account.json", "google-services.json",
            "googleservice-info.plist", "firebase_options.dart", "key.properties", "local.properties"}
@@ -136,18 +138,48 @@ def unpack(archive, workspace, expected):
         (root / "frontend").rename(workspace / "frontend")
 
 
+def valid_build_number(number):
+    return isinstance(number, str) and re.fullmatch(r"[1-9][0-9]{0,9}", number) is not None and int(number) <= 2100000000
+
+
+def valid_registration(app_id, release_ids):
+    # Each platform has its own version and therefore its own Shorebird release.
+    return (isinstance(app_id, str) and re.fullmatch(APP_ID, app_id) is not None
+            and isinstance(release_ids, dict) and bool(release_ids) and release_ids.keys() <= PLATFORMS
+            and all(type(value) is int and value > 0 for value in release_ids.values())
+            and len(set(release_ids.values())) == len(release_ids))
+
+
 def check_plan(plan):
-    if (set(plan) != {"source", "version", "internal_build", "android_build_type", "bundles", "update"}
+    if (set(plan) - {"shorebird"} != {"source", "version", "internal_build", "android_build_type", "bundles", "update"}
             or not re.fullmatch(SOURCE, plan["source"]) or not re.fullmatch(VERSION, plan["version"])
             or plan["internal_build"] not in ("0", "1") or plan["android_build_type"] not in ("apk", "appbundle", "both")):
         raise ValueError("Invalid release metadata")
     bundles = plan["bundles"]
     if (not isinstance(bundles, dict) or not bundles or not bundles.keys() <= LIBRARIES.keys()
-            or any(not re.fullmatch(DIGEST, d) for d in bundles.values()) or len(set(bundles.values())) != len(bundles)
-            or ("linux-x86_64" in bundles) != ("linux-arm64" in bundles)):
+            or any(not re.fullmatch(DIGEST, d) for d in bundles.values()) or len(set(bundles.values())) != len(bundles)):
         raise ValueError("Incomplete platform selection")
+    patching = False
+    if "shorebird" in plan:
+        settings = plan["shorebird"]
+        if (not isinstance(settings, dict) or settings.get("operation") not in ("release", "dry-run", "patch")
+                or not valid_build_number(settings.get("android_build_number"))):
+            raise ValueError("Invalid Shorebird operation or Android build number")
+        fields = {"operation", "android_build_number"}
+        patching = settings["operation"] != "release"
+        if patching:
+            fields.update(("app_id", "release_ids"))
+            if (not valid_registration(settings.get("app_id"), settings.get("release_ids"))
+                    or settings["release_ids"].keys() != {target.partition("-")[0] for target in bundles}):
+                raise ValueError("Expected a verified Shorebird registration for each selected platform")
+        if set(settings) != fields:
+            raise ValueError("Unexpected Shorebird settings")
+    # The native release always ships both Linux architectures. Shorebird's
+    # Linux updater only supports x64, so ARM64 must never claim a patch.
+    if ("linux-arm64" in bundles) != ("linux-x86_64" in bundles and not patching):
+        raise ValueError("Invalid Linux platform selection")
     update = plan["update"]
-    if bundles.keys() - {"ios-arm64", "android-arm64"}:
+    if not patching and bundles.keys() - {"ios-arm64", "android-arm64"}:
         if (not isinstance(update, dict) or set(update) != {"version", "minimum_server_version"}
                 or update["version"] != plan["version"]
                 or not re.fullmatch(VERSION, update["minimum_server_version"])):
@@ -162,7 +194,15 @@ def publish_plan(plan, output):
         Path("desktop-update.json").write_text(json.dumps(plan["update"], indent=2) + "\n")
     for field in ("source", "version", "internal_build", "android_build_type"):
         print(f"{field}={plan[field]}", file=output)
-    print(f"build_number={int(time.time())}", file=output)
+    # Patches must target the version code on the installed binary, even when
+    # a new workflow run handles the patch months after the original build.
+    settings = plan.get("shorebird")
+    print(f"shorebird={settings['operation'] if settings else ''}", file=output)
+    print(f"build_number={settings['android_build_number'] if settings else int(time.time())}", file=output)
+    registration = ""
+    if settings and "release_ids" in settings:
+        registration = json.dumps({key: settings[key] for key in ("app_id", "release_ids")}, separators=(",", ":"))
+    print(f"registration={registration}", file=output)
     linux = {}
     for target, digest in plan["bundles"].items():
         platform, arch = target.split("-")
@@ -186,8 +226,9 @@ def receive(target, digest, dest):
         raise ValueError("Invalid release service")
     url = origin + "/builder/" + target + "/" + digest
     client = urllib.request.build_opener(NoRedirect, urllib.request.ProxyHandler({}))
-    # Wait for split DNS before obtaining the short-lived identity. Never retry a claim.
-    for attempt in range(15):
+    # A baseline relay opens only after its private receipt has been uploaded.
+    # Wait before obtaining the short-lived identity. Never retry a claim.
+    for _ in range(45 if target == "manifest" else 15):
         try:
             with client.open(origin + "/builder/ready", timeout=5) as res:
                 if res.status == 200 and res.read(4) == b"ok":

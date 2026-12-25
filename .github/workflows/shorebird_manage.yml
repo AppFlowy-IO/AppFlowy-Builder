@@ -1,0 +1,91 @@
+name: Manage Shorebird patch
+run-name: >-
+  Shorebird ${{ inputs.operation }} · ${{ inputs.internal_build == '1' && 'internal' || 'production' }}
+  ${{ inputs.platform }} ${{ inputs.release_version }} patch ${{ inputs.patch_number }}
+  ${{ inputs.percentage && format('to {0}%', inputs.percentage) || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Move staging to stable, increase a stable rollout, or roll back
+        type: choice
+        options: [promote, rollout, rollback]
+        required: true
+      platform:
+        description: Platform to change (Linux x64 only)
+        type: choice
+        options: [android, ios, macos, windows, linux]
+        required: true
+      internal_build:
+        description: Choose 0 for production or 1 for internal staging rollback
+        type: choice
+        options: ['0', '1']
+        required: true
+      release_version:
+        description: Exact installed version including the build number
+        type: string
+        required: true
+      patch_number:
+        description: Patch number from the successful staging run
+        type: string
+        required: true
+      registration:
+        description: App UUID/release ID from the selected platform's staging summary
+        type: string
+        required: true
+      expected_sha:
+        description: Full reviewed Builder commit selected by Premium
+        type: string
+        required: true
+      percentage:
+        description: Required for promotion and rollout (0.01 to 100), leave empty for rollback
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shorebird-manage-${{ inputs.internal_build }}-${{ inputs.platform }}-${{ inputs.release_version }}
+  cancel-in-progress: false
+
+jobs:
+  manage:
+    if: >-
+      github.repository == 'AppFlowy-IO/AppFlowy-Builder' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == 1
+    environment: shorebird-production
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # A dispatch resolves main again after Premium checks its reviewed commit.
+      - name: Verify the reviewed Builder commit
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ || "$EXPECTED_SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::Builder main differs from the reviewed commit. Verify the Builder revision before dispatching again."
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867
+        with:
+          shorebird-version: '1.6.162'
+          cache: false
+      - name: Verify and update one platform patch
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+          SHOREBIRD_APP_ID: ${{ vars.SHOREBIRD_APP_ID }}
+          SHOREBIRD_INTERNAL_APP_ID: ${{ vars.SHOREBIRD_INTERNAL_APP_ID }}
+          INTERNAL_BUILD: ${{ inputs.internal_build }}
+          OPERATION: ${{ inputs.operation }}
+          PLATFORM: ${{ inputs.platform }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          PATCH_NUMBER: ${{ inputs.patch_number }}
+          REGISTRATION: ${{ inputs.registration }}
+          PERCENTAGE: ${{ inputs.percentage }}
+        run: python3 -I -B .github/scripts/shorebird_manage.py

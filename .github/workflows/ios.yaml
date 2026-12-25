@@ -1,6 +1,10 @@
 name: Build AppFlowy iOS
 on:
   workflow_call:
+    outputs:
+      registration:
+        description: Verified Shorebird registration for this platform
+        value: ${{ jobs.build.outputs.registration }}
     inputs:
       bundle:
         description: Private release input identifier
@@ -18,29 +22,41 @@ on:
         description: "Internal Build Type"
         required: true
         type: string
+      registration:
+        description: Original Shorebird app and release IDs for this patch
+        type: string
+        required: false
+        default: ''
+      shorebird:
+        description: Empty for Flutter, release for a baseline, dry-run or patch for staging
+        required: false
+        default: ''
+        type: string
       upload_url:
         description: "Upload URL for release assets"
         required: false
         type: string
     secrets:
+      SHOREBIRD_TOKEN:
+        required: false
       BUILDER_CLIENT_DEFINES_JSON:
         required: true
       FIREBASE_OPTIONS_DART_BASE64:
         required: true
       IOS_CERTIFICATE_BASE64:
-        required: true
+        required: false
       IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64:
         required: true
       IOS_KEYCHAIN_PASSWORD:
-        required: true
+        required: false
       IOS_PROVISION_PROFILE_BASE64:
-        required: true
+        required: false
       IOS_SHARE_PROVISION_PROFILE_BASE64:
-        required: true
+        required: false
       IOS_WIDGET_PROVISION_PROFILE_BASE64:
-        required: true
+        required: false
       P12_PASSWORD:
-        required: true
+        required: false
       SENTRY_DSN:
         required: false
       SENTRY_TOKEN:
@@ -48,12 +64,18 @@ on:
 
 jobs:
   build:
+    outputs:
+      registration: ${{ steps.register.outputs.registration }}
     name: ios-arm64
-    permissions:
-      contents: write
-      id-token: write
     runs-on: macos-26-intel
     env:
+      SHOREBIRD_REGISTRATION: ${{ inputs.registration }}
+      SHOREBIRD_MODE: ${{ inputs.shorebird }}
+      SHOREBIRD_APP_ID: ${{ vars.SHOREBIRD_APP_ID }}
+      SHOREBIRD_INTERNAL_APP_ID: ${{ vars.SHOREBIRD_INTERNAL_APP_ID }}
+      INTERNAL_BUILD: ${{ inputs.internal_build }}
+      RELEASE_BUNDLE: ${{ inputs.bundle }}
+      PACKAGE_APP: ${{ inputs.shorebird == '' || inputs.shorebird == 'release' }}
       BUILD_VERSION: ${{ inputs.build_name }}
       BUILD_NUMBER: ${{ inputs.build_number }}
 
@@ -115,7 +137,16 @@ jobs:
           fi
         shell: bash
 
+      - name: Install Shorebird and its pinned Flutter SDK
+        if: inputs.shorebird != ''
+        uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867
+        with:
+          shorebird-version: '1.6.162'
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: false
+
       - name: Install Flutter
+        if: inputs.shorebird == ''
         uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -126,7 +157,15 @@ jobs:
         working-directory: frontend/appflowy_flutter
         run: flutter pub get --enforce-lockfile
 
+      - name: Check or stage a Shorebird patch
+        if: env.PACKAGE_APP != 'true'
+        working-directory: frontend/appflowy_flutter
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+        run: python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird.py" ios
+
       - name: Install the Apple certificate and provisioning profile
+        if: env.PACKAGE_APP == 'true'
         env:
           IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
           P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
@@ -170,6 +209,9 @@ jobs:
           done
 
       - name: Build and export signed IPA
+        if: env.PACKAGE_APP == 'true'
+        env:
+          SHOREBIRD_TOKEN: ${{ inputs.shorebird == 'release' && secrets.SHOREBIRD_TOKEN || '' }}
         working-directory: frontend/appflowy_flutter
         shell: bash
         run: |
@@ -180,10 +222,20 @@ jobs:
             --split-debug-info=./debug_info --obfuscate
 
       - name: Check release payload
+        if: env.PACKAGE_APP == 'true'
         run: |
           python -I -B .github/scripts/verify_release_payload.py --archive "frontend/appflowy_flutter/build/ios/distribution/AppFlowy-$BUILD_VERSION.ipa"
 
+      - name: Publish the verified Shorebird baseline
+        id: register
+        if: inputs.shorebird == 'release'
+        working-directory: frontend/appflowy_flutter
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+        run: python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird.py" ios
+
       - name: Upload IPA
+        if: env.PACKAGE_APP == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: AppFlowy-${{ inputs.build_name }}.ipa
@@ -191,7 +243,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload IPA and Xcode archive to Release
-        if: inputs.upload_url != ''
+        if: env.PACKAGE_APP == 'true' && inputs.upload_url != ''
         shell: bash
         env:
           UPLOAD_URL: ${{ inputs.upload_url }}
@@ -211,10 +263,15 @@ jobs:
           done
 
       - name: Check for direct symbol upload
+        if: inputs.shorebird != 'dry-run'
         id: symbols
         env:
           ENABLED: ${{ secrets.SENTRY_TOKEN != '' }}
-        run: echo "enabled=$ENABLED" >> "$GITHUB_OUTPUT"
+        run: |
+          if [[ -n "$SHOREBIRD_MODE" && ! -d frontend/appflowy_flutter/debug_info ]]; then
+            ENABLED=false
+          fi
+          echo "enabled=$ENABLED" >> "$GITHUB_OUTPUT"
 
       - name: Setup Sentry CLI
         if: steps.symbols.outputs.enabled == 'true'

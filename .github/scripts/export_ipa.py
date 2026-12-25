@@ -11,6 +11,7 @@ from xml.parsers.expat import ExpatError
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shorebird
 from verify_release_payload import check_name
 
 
@@ -177,12 +178,17 @@ def build_ipa(flags):
     with tempfile.TemporaryDirectory(dir=runner_temp) as directory:
         work = Path(directory)
         signing = export_options(runner_temp)
+        use_shorebird = os.environ.get("SHOREBIRD_MODE") == "release"
+        if use_shorebird:
+            signing["manageAppVersionAndBuildNumber"] = False
         configure_archive_signing(signing)
         options = work / "ExportOptions.plist"
         options.write_bytes(plistlib.dumps(signing))
-        run_build("Flutter iOS release compilation", [
-            "flutter", "build", "ipa", f"--export-options-plist={options}", *flags,
-        ])
+        export_flag = f"--export-options-plist={options}"
+        if use_shorebird:
+            shorebird.build_release("ios", export_flag)
+        else:
+            run_build("Flutter iOS release compilation", ["flutter", "build", "ipa", export_flag, *flags])
         archive = find_archive(ios)
         packages = list((ios / "ipa").glob("*.ipa")) or export_archive(archive, options, work)
         if (len(packages) != 1 or packages[0].is_symlink() or not packages[0].is_file()

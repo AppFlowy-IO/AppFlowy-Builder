@@ -1,9 +1,13 @@
 """Build the requested Android packages without publishing private build logs."""
 
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shorebird
 
 
 # Only report known Gradle tasks and fixed diagnoses. Raw exceptions can quote
@@ -46,6 +50,11 @@ def failure(output):
 def build(kind, flags):
     if kind not in {"apk", "appbundle", "both"}:
         raise SystemExit("Invalid Android release format")
+    if os.environ.get("SHOREBIRD_MODE") == "release":
+        # An APK release also produces the AAB that Shorebird uses for patches.
+        artifact = "aab" if kind == "appbundle" else "apk"
+        shorebird.build_release("android", "--target-platform=android-arm64", f"--artifact={artifact}")
+        return
     # The workflow already verified this dependency graph with --enforce-lockfile.
     lock = Path("pubspec.lock")
     verified = lock.read_bytes()

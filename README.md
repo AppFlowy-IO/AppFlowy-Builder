@@ -28,6 +28,96 @@ Android also needs `ANDROID_GOOGLE_SERVICES_JSON_BASE64` and iOS needs
 The job checks the application payload before upload. Compiled libraries
 can still contain strings and linker symbols.
 
+### Shorebird on mobile and desktop
+
+Standard builds keep the existing Flutter and signing steps. To enable
+Shorebird, register separate apps for production and internal builds and set
+`SHOREBIRD_APP_ID` and `SHOREBIRD_INTERNAL_APP_ID` to their UUIDs in Builder
+Actions variables. Keep those IDs fixed for the lifetime of the releases.
+Store a [Shorebird service account key](https://docs.shorebird.dev/code-push/ci/github/)
+as the repository secret `SHOREBIRD_TOKEN`. Limit it to the apps that this
+builder releases and patches. Before enabling patch management, configure
+the `shorebird-production` GitHub environment with required reviewers,
+deployment limited to `main` and a separate `SHOREBIRD_TOKEN` secret for
+management. GitHub falls back to the repository key if this override is absent.
+
+Start builds from the private controller. Its verified manifest selects
+one of three operations for the whole run.
+
+| Operation | Result |
+| --- | --- |
+| `release` | Build a new native version, verify the packages and register the supported builds with Shorebird. Distribute these binaries to enable patching. |
+| `dry-run` | Build a patch against the exact installed release and reject asset or native differences detected by Shorebird. |
+| `patch` | Repeat the checks, then publish a Dart patch to `staging`. Record the patch number from each platform's run summary. |
+
+Desktop releases still require the server compatibility policy and follow the
+native update workflow. Both Linux packages ship together. Shorebird's
+[Linux CLI](https://github.com/shorebirdtech/shorebird/blob/v1.6.162/packages/shorebird_cli/lib/src/artifact_manager.dart#L690-L694)
+targets x64. Linux ARM64 uses the standard Flutter build and receives updates
+through native releases. Patch jobs receive only the x64 Linux project.
+Neither patch operation receives signing keys, uploads desktop update metadata
+or creates a GitHub release.
+
+Linux registration waits for the smoke tests and draft uploads on both
+architectures. It uses the tested x64 tarball and a one-day encrypted
+artifact containing the Shorebird manifest and supplement. Keep the same
+service account key until the run finishes.
+
+Before publishing the GitHub release, Builder saves the app UUID and each
+platform's Shorebird release ID in the public `shorebird-registration`
+artifact. Preserve it for the patch lifetime, up to 90 days. The controller
+uses the original run and registration record for dry runs and staging.
+Inspect the publication step if the controller loses contact. Slack
+notifications are optional and have no effect on patch eligibility.
+
+Keep the private controller's Dart-only source checks and frozen native
+inputs in place. The pinned CLI skips native comparisons on
+[Windows](https://github.com/shorebirdtech/shorebird/blob/v1.6.162/packages/shorebird_cli/lib/src/archive_analysis/windows_archive_differ.dart)
+and [Linux](https://github.com/shorebirdtech/shorebird/blob/v1.6.162/packages/shorebird_cli/lib/src/archive_analysis/linux_bundle_differ.dart).
+Ship native, dependency and asset changes in a new release.
+
+Keep each release's app configuration, Flutter SDK and build number fixed.
+On Flutter 3.44.9, Shorebird builds disable Dart obfuscation and use strict
+patch verification. Keep Shorebird Crash Reporting disabled for both apps
+on this iOS SDK. The CLI can otherwise inject split debug info and cause a
+launch crash. Mobile patch builds verify the resolved package paths after
+preflight and reuse them for staging with `--no-pub`.
+Standard mobile builds retain obfuscation. Shorebird
+macOS builds use Flutter 3.47.9 and `pubspec.shorebird-macos.lock`. In this
+temporary project only, keep RxDart at 0.27.7 for the pinned cache manager
+when resolving the Dart 3.13 compatible PDF engine. The
+signed main app needs `com.apple.security.cs.allow-unsigned-executable-memory`
+for Intel patches. Nested code retains its original entitlements. Review the
+[Shorebird release notes](https://github.com/shorebirdtech/shorebird/blob/v1.6.162/RELEASE_NOTES.md)
+before upgrading the CLI pin across the build and management workflows.
+
+After device testing, use Premium's **Shorebird** action on protected `main`.
+Copy the selected platform's `registration` (app UUID/release ID), exact
+release version and patch number from its successful Builder staging summary.
+Each platform uses a distinct Shorebird version so it can pin its own
+Flutter revision. Premium sends its reviewed Builder commit as `expected_sha`.
+The [management workflow](.github/workflows/shorebird_manage.yml) checks the
+commit before checkout and verifies the registered release before the change
+and again before reporting success. Keep these identifiers for rollback even
+after the native release artifacts expire.
+
+| Platform | Shorebird release version |
+| --- | --- |
+| Android ARM64 | `X.Y.Z+<original Android version code>` |
+| iOS | `X.Y.Z+1` |
+| macOS universal | `X.Y.Z+X.Y.Z` (Sparkle's increasing bundle version) |
+| Windows x64 | `X.Y.Z+3` |
+| Linux x64 | `X.Y.Z+4` |
+
+Choose `internal_build=0` for the production app.
+Use `promote` to move a staging patch to stable or `rollout` to increase its
+coverage. Supply a percentage from 0.01 to 100 for either operation.
+Use `rollback` with an empty percentage to withdraw the selected patch.
+Internal builds (`internal_build=1`) use staging and only support rollback
+here. If a change is unconfirmed, inspect the patch and any
+[track approvals](https://docs.shorebird.dev/code-push/guides/staging-patches/)
+in Shorebird before retrying.
+
 ### Requirements for iOS
 
 To build for iOS, set the following secrets in your repository:
@@ -68,7 +158,7 @@ For instructions on creating these secrets, see [Flutter's deployment guide for 
 
 ### Requirements for macOS
 
-Every macOS build produces universal, Apple silicon (ARM64), and Intel (x86_64)
+Every macOS native release produces universal, Apple silicon (ARM64), and Intel (x86_64)
 packages as `AppFlowy-<version>-macos-<architecture>.dmg` and `.zip` assets,
 where `<architecture>` is `universal`, `arm64`, or `x86_64`. Each package
 contains `AppFlowy.app`. A private Xcode host supplies universal static
@@ -78,14 +168,19 @@ Auto-update generates separate ARM64 and x86_64 appcasts. As before the
 ARM64-only change, the ARM64 appcast points to the universal DMG and the x86_64
 appcast points to the x86_64 DMG.
 
-To build for macOS, set the following secrets:
+Shorebird macOS releases require Developer ID signing and notarization.
+Standard builds can skip these steps if credentials are absent. Patch and
+dry-run jobs receive no signing or notarization secrets.
+
+Configure these signing secrets in Builder.
 
 - `MACOS_CERTIFICATE_BASE64`
 - `MACOS_CODESIGN_ID`
+- `P12_PASSWORD` if the certificate archive is password-protected
 
 Refer to [GitHub's guide on deploying Xcode applications](https://docs.github.com/en/actions/deployment/deploying-xcode-applications/installing-an-apple-certificate-on-macos-runners-for-xcode-development) for details.
 
-Optional secrets for macOS:
+Configure all three notarization secrets before starting a Shorebird release.
 
 - `MACOS_NOTARY_PWD`
 - `MACOS_NOTARY_USER`
