@@ -24,7 +24,8 @@ jobs:
           ts_client_id: fixture
           ts_audience: fixture
           bundle_origin: https://example.invalid
-      - run: python -m pip install PyYAML==6.0.3
+      - run: |
+          python -m pip install --only-binary=:all: -r scripts/requirements-update-validation.txt
       - run: |
           python -B -m unittest discover -s .github/scripts/tests -p 'test_desktop_update_metadata.py'
           python -B -m unittest discover -s .github/scripts/tests -p 'test_prebuilt_platforms.py'

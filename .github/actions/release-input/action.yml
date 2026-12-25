@@ -32,6 +32,12 @@ outputs:
   build_number:
     description: Validated build number
     value: ${{ steps.claim.outputs.build_number }}
+  registration:
+    description: Original app and selected release IDs for patches
+    value: ${{ steps.claim.outputs.registration }}
+  shorebird:
+    description: Validated Shorebird operation, empty for a standard build
+    value: ${{ steps.claim.outputs.shorebird }}
   internal_build:
     description: Validated internal build
     value: ${{ steps.claim.outputs.internal_build }}

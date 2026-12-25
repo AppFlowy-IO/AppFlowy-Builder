@@ -25,6 +25,8 @@ jobs:
       source: ${{ steps.plan.outputs.source }}
       version: ${{ steps.plan.outputs.version }}
       build_number: ${{ steps.plan.outputs.build_number }}
+      shorebird: ${{ steps.plan.outputs.shorebird }}
+      registration: ${{ steps.plan.outputs.registration }}
       internal_build: ${{ steps.plan.outputs.internal_build }}
       android_build_type: ${{ steps.plan.outputs.android_build_type }}
       android: ${{ steps.plan.outputs.android }}
@@ -48,7 +50,9 @@ jobs:
           bundle: ${{ inputs.manifest }}
 
       - name: Preserve desktop update metadata
-        if: steps.plan.outputs.windows != '' || steps.plan.outputs.linux != '' || steps.plan.outputs.macos != ''
+        if: >-
+          (steps.plan.outputs.shorebird == '' || steps.plan.outputs.shorebird == 'release') &&
+          (steps.plan.outputs.windows != '' || steps.plan.outputs.linux != '' || steps.plan.outputs.macos != '')
         uses: actions/upload-artifact@v4
         with:
           name: desktop-update.json
@@ -57,6 +61,7 @@ jobs:
 
       - name: Create a draft for the selected packages
         id: release
+        if: steps.plan.outputs.shorebird == '' || steps.plan.outputs.shorebird == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.plan.outputs.version }}
@@ -76,16 +81,22 @@ jobs:
   build-android:
     name: Build Android
     needs: prepare
-    if: needs.prepare.outputs.android != ''
+    if: needs.prepare.outputs.android != '' && needs.prepare.outputs.upload_url != ''
+    permissions: &package-permissions
+      contents: write
+      id-token: write
     uses: ./.github/workflows/android.yaml
-    with:
+    with: &android-inputs
       bundle: ${{ needs.prepare.outputs.android }}
+      shorebird: ${{ needs.prepare.outputs.shorebird }}
+      registration: ${{ needs.prepare.outputs.registration }}
       build_name: ${{ needs.prepare.outputs.version }}
       build_number: ${{ needs.prepare.outputs.build_number }}
       build_type: ${{ needs.prepare.outputs.android_build_type }}
       internal_build: ${{ needs.prepare.outputs.internal_build }}
       upload_url: ${{ needs.prepare.outputs.upload_url }}
     secrets:
+      SHOREBIRD_TOKEN: ${{ needs.prepare.outputs.shorebird == 'release' && secrets.SHOREBIRD_TOKEN || '' }}
       FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
       BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
       ANDROID_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
@@ -98,16 +109,20 @@ jobs:
   build-ios:
     name: Build iOS
     needs: prepare
-    if: needs.prepare.outputs.ios != ''
+    if: needs.prepare.outputs.ios != '' && needs.prepare.outputs.upload_url != ''
+    permissions: *package-permissions
     uses: ./.github/workflows/ios.yaml
-    with:
+    with: &ios-inputs
       bundle: ${{ needs.prepare.outputs.ios }}
+      shorebird: ${{ needs.prepare.outputs.shorebird }}
+      registration: ${{ needs.prepare.outputs.registration }}
       build_name: ${{ needs.prepare.outputs.version }}
       # Both embedded iOS extension targets still set CURRENT_PROJECT_VERSION to 1.
       build_number: '1'
       internal_build: ${{ needs.prepare.outputs.internal_build }}
       upload_url: ${{ needs.prepare.outputs.upload_url }}
     secrets:
+      SHOREBIRD_TOKEN: ${{ needs.prepare.outputs.shorebird == 'release' && secrets.SHOREBIRD_TOKEN || '' }}
       FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
       BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
       IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64: ${{ secrets.IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64 }}
@@ -120,18 +135,62 @@ jobs:
       SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
       SENTRY_TOKEN: ${{ secrets.SENTRY_TOKEN }}
 
+  # Keep the relay's trusted workflow identities while withholding the store
+  # keys and GitHub release permissions from both patch operations.
+  patch-android:
+    name: Shorebird Android ${{ needs.prepare.outputs.shorebird }}
+    needs: prepare
+    if: >-
+      needs.prepare.outputs.android != '' &&
+      (needs.prepare.outputs.shorebird == 'patch' || needs.prepare.outputs.shorebird == 'dry-run')
+    permissions: &patch-permissions
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/android.yaml
+    with: *android-inputs
+    secrets:
+      SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+      FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
+      BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
+      ANDROID_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
+      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+      SENTRY_TOKEN: ${{ needs.prepare.outputs.shorebird == 'patch' && secrets.SENTRY_TOKEN || '' }}
+
+  patch-ios:
+    name: Shorebird iOS ${{ needs.prepare.outputs.shorebird }}
+    needs: prepare
+    if: >-
+      needs.prepare.outputs.ios != '' &&
+      (needs.prepare.outputs.shorebird == 'patch' || needs.prepare.outputs.shorebird == 'dry-run')
+    permissions: *patch-permissions
+    uses: ./.github/workflows/ios.yaml
+    with: *ios-inputs
+    secrets:
+      SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+      FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
+      BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
+      IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64: ${{ secrets.IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64 }}
+      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+      SENTRY_TOKEN: ${{ needs.prepare.outputs.shorebird == 'patch' && secrets.SENTRY_TOKEN || '' }}
+
   build-macos:
     name: Build macOS
     needs: prepare
-    if: needs.prepare.outputs.macos != ''
+    if: needs.prepare.outputs.macos != '' && needs.prepare.outputs.upload_url != ''
+    permissions: *package-permissions
     uses: ./.github/workflows/macos.yaml
-    with:
+    with: &macos-inputs
       bundle: ${{ needs.prepare.outputs.macos }}
+      shorebird: ${{ needs.prepare.outputs.shorebird }}
+      registration: ${{ needs.prepare.outputs.registration }}
       build_name: ${{ needs.prepare.outputs.version }}
+      # Sparkle needs a monotonically increasing CFBundleVersion.
+      build_number: ${{ needs.prepare.outputs.version }}
       arch: All
       internal_build: ${{ needs.prepare.outputs.internal_build }}
       upload_url: ${{ needs.prepare.outputs.upload_url }}
     secrets:
+      SHOREBIRD_TOKEN: ${{ needs.prepare.outputs.shorebird == 'release' && secrets.SHOREBIRD_TOKEN || '' }}
       FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
       BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
       MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
@@ -145,36 +204,85 @@ jobs:
   build-windows:
     name: Build Windows
     needs: prepare
-    if: needs.prepare.outputs.windows != ''
+    if: needs.prepare.outputs.windows != '' && needs.prepare.outputs.upload_url != ''
+    permissions: *package-permissions
     uses: ./.github/workflows/windows.yaml
-    with:
+    with: &windows-inputs
       bundle: ${{ needs.prepare.outputs.windows }}
+      shorebird: ${{ needs.prepare.outputs.shorebird }}
+      registration: ${{ needs.prepare.outputs.registration }}
       build_name: ${{ needs.prepare.outputs.version }}
+      build_number: '3'
       internal_build: ${{ needs.prepare.outputs.internal_build }}
       upload_url: ${{ needs.prepare.outputs.upload_url }}
-    secrets:
+    secrets: &desktop-package-secrets
+      SHOREBIRD_TOKEN: ${{ needs.prepare.outputs.shorebird == 'release' && secrets.SHOREBIRD_TOKEN || '' }}
       FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
       BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
 
   build-linux:
     name: Build Linux
     needs: prepare
-    if: needs.prepare.outputs.linux != ''
+    if: needs.prepare.outputs.linux != '' && needs.prepare.outputs.upload_url != ''
+    permissions: *package-permissions
     uses: ./.github/workflows/linux.yaml
-    with:
+    with: &linux-inputs
       bundle: ${{ needs.prepare.outputs.linux }}
+      shorebird: ${{ needs.prepare.outputs.shorebird }}
+      registration: ${{ needs.prepare.outputs.registration }}
       build_name: ${{ needs.prepare.outputs.version }}
+      build_number: '4'
       internal_build: ${{ needs.prepare.outputs.internal_build }}
       upload_url: ${{ needs.prepare.outputs.upload_url }}
+    secrets: *desktop-package-secrets
+
+  patch-macos:
+    name: Shorebird macOS ${{ needs.prepare.outputs.shorebird }}
+    needs: prepare
+    if: >-
+      needs.prepare.outputs.macos != '' &&
+      (needs.prepare.outputs.shorebird == 'patch' || needs.prepare.outputs.shorebird == 'dry-run')
+    permissions: *patch-permissions
+    uses: ./.github/workflows/macos.yaml
+    with: *macos-inputs
     secrets:
+      SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
       FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
       BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
+      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+
+  patch-windows:
+    name: Shorebird Windows ${{ needs.prepare.outputs.shorebird }}
+    needs: prepare
+    if: >-
+      needs.prepare.outputs.windows != '' &&
+      (needs.prepare.outputs.shorebird == 'patch' || needs.prepare.outputs.shorebird == 'dry-run')
+    permissions: *patch-permissions
+    uses: ./.github/workflows/windows.yaml
+    with: *windows-inputs
+    secrets: &desktop-patch-secrets
+      SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+      FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
+      BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
+
+  patch-linux:
+    name: Shorebird Linux ${{ needs.prepare.outputs.shorebird }}
+    needs: prepare
+    if: >-
+      needs.prepare.outputs.linux != '' &&
+      (needs.prepare.outputs.shorebird == 'patch' || needs.prepare.outputs.shorebird == 'dry-run')
+    permissions: *patch-permissions
+    uses: ./.github/workflows/linux.yaml
+    with: *linux-inputs
+    secrets: *desktop-patch-secrets
 
   publish:
     name: Publish validated release
     needs: [prepare, build-android, build-ios, build-macos, build-windows, build-linux]
     if: >-
       !cancelled() && needs.prepare.result == 'success' &&
+      (needs.prepare.outputs.shorebird == '' || github.run_attempt == 1) &&
+      needs.prepare.outputs.upload_url != '' &&
       !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
       (needs.prepare.outputs.android == '' || needs.build-android.result == 'success') &&
       (needs.prepare.outputs.ios == '' || needs.build-ios.result == 'success') &&
@@ -185,12 +293,46 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Preserve only the app and release identities returned by Shorebird,
+      # indexed by this exact run. A patch must never infer them from a version.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: needs.prepare.outputs.shorebird == 'release'
+        with:
+          persist-credentials: false
+      - name: Validate every selected platform registration
+        if: needs.prepare.outputs.shorebird == 'release'
+        env:
+          SHOREBIRD_APP_ID: ${{ vars.SHOREBIRD_APP_ID }}
+          SHOREBIRD_INTERNAL_APP_ID: ${{ vars.SHOREBIRD_INTERNAL_APP_ID }}
+          RELEASE_SOURCE: ${{ needs.prepare.outputs.source }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+          INTERNAL_BUILD: ${{ needs.prepare.outputs.internal_build }}
+          TARGETS: >-
+            ${{ needs.prepare.outputs.android && 'android' || '' }} ${{ needs.prepare.outputs.ios && 'ios' || '' }}
+            ${{ needs.prepare.outputs.macos && 'macos' || '' }} ${{ needs.prepare.outputs.windows && 'windows' || '' }}
+            ${{ needs.prepare.outputs.linux && 'linux' || '' }}
+          ANDROID: ${{ needs.build-android.outputs.registration }}
+          IOS: ${{ needs.build-ios.outputs.registration }}
+          MACOS: ${{ needs.build-macos.outputs.registration }}
+          WINDOWS: ${{ needs.build-windows.outputs.registration }}
+          LINUX: ${{ needs.build-linux.outputs.registration }}
+        run: python3 -I -B .github/scripts/shorebird_registration.py
+      - name: Save the identities before making the release public
+        if: needs.prepare.outputs.shorebird == 'release'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shorebird-registration
+          path: registration.json
+          if-no-files-found: error
+          retention-days: 90
       - name: Publish after all selected jobs succeed
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
       - uses: 8398a7/action-slack@v3
+        continue-on-error: true
         with:
           status: success
           text: |

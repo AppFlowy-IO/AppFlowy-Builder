@@ -1,6 +1,10 @@
 name: Build AppFlowy Windows
 on:
   workflow_call:
+    outputs:
+      registration:
+        description: Verified Shorebird registration for this platform
+        value: ${{ jobs.build.outputs.registration }}
     inputs:
       bundle:
         description: Private release input identifier
@@ -10,15 +14,31 @@ on:
         description: "Build Version"
         required: true
         type: string
+      build_number:
+        description: "Build Number"
+        required: true
+        type: string
       internal_build:
         description: "Internal Build Type"
         required: true
+        type: string
+      registration:
+        description: Original Shorebird app and release IDs for this patch
+        type: string
+        required: false
+        default: ''
+      shorebird:
+        description: Empty for Flutter, release for a baseline, dry-run or patch for staging
+        required: false
+        default: ''
         type: string
       upload_url:
         description: "Upload URL for release assets"
         required: false
         type: string
     secrets:
+      SHOREBIRD_TOKEN:
+        required: false
       BUILDER_CLIENT_DEFINES_JSON:
         required: true
       FIREBASE_OPTIONS_DART_BASE64:
@@ -26,12 +46,19 @@ on:
 
 jobs:
   build:
+    outputs:
+      registration: ${{ steps.register.outputs.registration }}
     name: windows-x86_64
-    permissions:
-      contents: write
-      id-token: write
     env:
+      SHOREBIRD_REGISTRATION: ${{ inputs.registration }}
+      SHOREBIRD_MODE: ${{ inputs.shorebird }}
+      SHOREBIRD_APP_ID: ${{ vars.SHOREBIRD_APP_ID }}
+      SHOREBIRD_INTERNAL_APP_ID: ${{ vars.SHOREBIRD_INTERNAL_APP_ID }}
+      INTERNAL_BUILD: ${{ inputs.internal_build }}
+      RELEASE_BUNDLE: ${{ inputs.bundle }}
+      PACKAGE_APP: ${{ inputs.shorebird == '' || inputs.shorebird == 'release' }}
       BUILD_VERSION: ${{ inputs.build_name }}
+      BUILD_NUMBER: ${{ inputs.build_number }}
       WINDOWS_APP_RELEASE_PATH: frontend\appflowy_flutter\product\${{ inputs.build_name }}\windows
       WINDOWS_ZIP_NAME: AppFlowy-${{ inputs.build_name }}-windows-x86_64.zip
       WINDOWS_INSTALLER_NAME: AppFlowy-${{ inputs.build_name }}-windows-x86_64
@@ -73,16 +100,25 @@ jobs:
           firebase_options: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
           client_defines: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
 
+      - name: Install Shorebird and its pinned Flutter SDK
+        if: env.SHOREBIRD_MODE != ''
+        uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867
+        with:
+          shorebird-version: '1.6.162'
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: false
+
       - name: Install Flutter
+        if: env.SHOREBIRD_MODE == ''
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: false
 
-      - name: Build Windows app
+      - name: Resolve desktop dependencies
         working-directory: frontend/appflowy_flutter
-        env:
+        env: &windows-pub
           # Pub checks out the entire plugin repository. Keep paths short for
           # build tools and let Git handle files that still exceed MAX_PATH.
           PUB_CACHE: ${{ runner.temp }}\pub
@@ -98,9 +134,31 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           flutter pub get --enforce-lockfile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows app
+        if: env.SHOREBIRD_MODE == ''
+        working-directory: frontend/appflowy_flutter
+        env: *windows-pub
+        run: |
           flutter build windows --release --no-pub "--build-name=$env:BUILD_VERSION" `
             "--dart-define-from-file=$env:RUNNER_TEMP\client-defines.json" *> "$env:RUNNER_TEMP\flutter-build.log"
           if ($LASTEXITCODE -ne 0) { throw 'Flutter Windows release compilation failed' }
+
+      - name: Build with Shorebird
+        if: env.SHOREBIRD_MODE != ''
+        working-directory: frontend/appflowy_flutter
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+          PUB_CACHE: ${{ runner.temp }}\pub
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.longpaths
+          GIT_CONFIG_VALUE_0: 'true'
+        run: python -I -B "$env:GITHUB_WORKSPACE/.github/scripts/shorebird.py" windows build
+
+      - name: Stage desktop application
+        if: env.PACKAGE_APP == 'true'
+        working-directory: frontend/appflowy_flutter
+        run: |
           $source = 'build\windows\x64\runner\Release'
           foreach ($file in 'AppFlowy.exe', 'dart_ffi.dll', 'super_native_extensions.dll') {
             if (!(Test-Path -Path "$source\$file" -PathType Leaf)) {
@@ -112,17 +170,20 @@ jobs:
           Copy-Item -Recurse $source "$output\AppFlowy"
 
       - name: Copy Visual C++ redistributables
+        if: env.PACKAGE_APP == 'true'
         run: |
           Copy-Item "C:\Windows\System32\msvcp140.dll" "${{ env.WINDOWS_APP_RELEASE_PATH }}\AppFlowy\"
           Copy-Item "C:\Windows\System32\vcruntime140.dll" "${{ env.WINDOWS_APP_RELEASE_PATH }}\AppFlowy\"
           Copy-Item "C:\Windows\System32\vcruntime140_1.dll" "${{ env.WINDOWS_APP_RELEASE_PATH }}\AppFlowy\"
 
       - name: Check release payload
+        if: env.PACKAGE_APP == 'true'
         run: |
           python -I -B .github/scripts/verify_release_payload.py --directory "$env:WINDOWS_APP_RELEASE_PATH\AppFlowy"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify Windows update compatibility
+        if: env.PACKAGE_APP == 'true'
         run: |
           python -m pip install -r scripts/requirements-update-validation.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -131,26 +192,31 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Archive Asset
+        if: env.PACKAGE_APP == 'true'
         uses: vimtor/action-zip@v1
         with:
           files: ${{ env.WINDOWS_APP_RELEASE_PATH }}\
           dest: ${{ env.WINDOWS_APP_RELEASE_PATH }}\${{ env.WINDOWS_ZIP_NAME }}
 
       - name: Copy installer config & icon file
+        if: env.PACKAGE_APP == 'true'
         working-directory: frontend
         run: |
           cp scripts/windows_installer/* ../${{ env.WINDOWS_APP_RELEASE_PATH }}
 
       - name: Install Inno Setup
+        if: env.PACKAGE_APP == 'true'
         run: |
           choco install innosetup -y
 
       - name: Build installer executable
+        if: env.PACKAGE_APP == 'true'
         working-directory: ${{ env.WINDOWS_APP_RELEASE_PATH }}
         run: |
           iscc /F${{ env.WINDOWS_INSTALLER_NAME }} inno_setup_config.iss /DAppVersion=${{ inputs.build_name }}
 
       - name: Verify packaged Windows PDFs
+        if: env.PACKAGE_APP == 'true'
         run: |
           python scripts/verify_windows_pdf.py release `
             --zip "$env:WINDOWS_APP_RELEASE_PATH\$env:WINDOWS_ZIP_NAME" `
@@ -159,7 +225,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Preserve Windows PDF validation evidence
-        if: always()
+        if: env.PACKAGE_APP == 'true' && always()
         uses: actions/upload-artifact@v4
         with:
           name: windows-pdf-release-smoke
@@ -167,14 +233,23 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Publish the verified Shorebird baseline
+        id: register
+        if: env.SHOREBIRD_MODE == 'release'
+        working-directory: frontend/appflowy_flutter
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+        run: python -I -B "$env:GITHUB_WORKSPACE/.github/scripts/shorebird.py" windows
+
       - name: Upload EXE
+        if: env.PACKAGE_APP == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.WINDOWS_INSTALLER_NAME }}.exe
           path: ${{ env.WINDOWS_APP_RELEASE_PATH }}\Output\${{ env.WINDOWS_INSTALLER_NAME }}.exe
 
       - name: Upload EXE to Release
-        if: inputs.upload_url != ''
+        if: env.PACKAGE_APP == 'true' && inputs.upload_url != ''
         shell: bash
         env:
           UPLOAD_URL: ${{ inputs.upload_url }}
@@ -191,13 +266,14 @@ jobs:
             "${UPLOAD_URL%%\{*}?name=$encoded_filename"
 
       - name: Upload ZIP
+        if: env.PACKAGE_APP == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.WINDOWS_ZIP_NAME }}
           path: ${{ env.WINDOWS_APP_RELEASE_PATH }}/${{ env.WINDOWS_ZIP_NAME }}
 
       - name: Upload ZIP to Release
-        if: inputs.upload_url != ''
+        if: env.PACKAGE_APP == 'true' && inputs.upload_url != ''
         shell: bash
         env:
           UPLOAD_URL: ${{ inputs.upload_url }}

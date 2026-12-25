@@ -1,6 +1,10 @@
 name: Build AppFlowy macOS
 on:
   workflow_call:
+    outputs:
+      registration:
+        description: Verified Shorebird registration for this platform
+        value: ${{ jobs.universal.outputs.registration }}
     inputs:
       bundle:
         description: Private release input identifier
@@ -15,15 +19,31 @@ on:
         required: false
         type: string
         default: "All"
+      build_number:
+        description: "Build Number"
+        required: true
+        type: string
       internal_build:
         description: "Internal Build Type"
         required: true
+        type: string
+      registration:
+        description: Original Shorebird app and release IDs for this patch
+        type: string
+        required: false
+        default: ''
+      shorebird:
+        description: Empty for Flutter, release for a baseline, dry-run or patch for staging
+        required: false
+        default: ''
         type: string
       upload_url:
         description: "Upload URL for release assets"
         required: false
         type: string
     secrets:
+      SHOREBIRD_TOKEN:
+        required: false
       BUILDER_CLIENT_DEFINES_JSON:
         required: true
       FIREBASE_OPTIONS_DART_BASE64:
@@ -45,16 +65,23 @@ on:
 
 jobs:
   universal:
+    outputs:
+      registration: ${{ steps.register.outputs.registration }}
     name: macos-universal
-    permissions:
-      contents: write
-      id-token: write
     runs-on: macos-latest
 
     if: ${{ inputs.arch == 'All' || inputs.arch == 'universal' }}
 
     env:
+      SHOREBIRD_REGISTRATION: ${{ inputs.registration }}
+      SHOREBIRD_MODE: ${{ inputs.shorebird }}
+      SHOREBIRD_APP_ID: ${{ vars.SHOREBIRD_APP_ID }}
+      SHOREBIRD_INTERNAL_APP_ID: ${{ vars.SHOREBIRD_INTERNAL_APP_ID }}
+      INTERNAL_BUILD: ${{ inputs.internal_build }}
+      RELEASE_BUNDLE: ${{ inputs.bundle }}
+      PACKAGE_APP: ${{ inputs.shorebird == '' || inputs.shorebird == 'release' }}
       BUILD_VERSION: ${{ inputs.build_name }}
+      BUILD_NUMBER: ${{ inputs.build_number }}
       MACOS_APP_RELEASE_PATH: frontend/appflowy_flutter/product/${{ inputs.build_name }}/macos/Release
       MACOS_ASSET_PREFIX: AppFlowy-${{ inputs.build_name }}-macos
       MACOS_ENTITLEMENTS_PATH: frontend/appflowy_flutter/macos/Runner/Release.entitlements
@@ -85,33 +112,66 @@ jobs:
           client_defines: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
           sentry_dsn: ${{ secrets.SENTRY_DSN }}
 
+      - name: Prepare macOS Shorebird build
+        if: env.SHOREBIRD_MODE != ''
+        working-directory: frontend/appflowy_flutter
+        run: python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird.py" macos prepare
+
+      - name: Install Shorebird and its pinned Flutter SDK
+        if: env.SHOREBIRD_MODE != ''
+        uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867
+        with:
+          shorebird-version: '1.6.162'
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: false
+
       - name: Install Flutter
+        if: env.SHOREBIRD_MODE == ''
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: false
 
-      - name: Build AppFlowy (Universal)
+      - name: Resolve desktop dependencies
         working-directory: frontend/appflowy_flutter
         run: |
           set -euo pipefail
           flutter config --enable-macos-desktop
           flutter pub get --enforce-lockfile
+
+      - name: Build AppFlowy (Universal)
+        if: env.SHOREBIRD_MODE == ''
+        working-directory: frontend/appflowy_flutter
+        run: |
           flutter build macos --release --no-pub --build-name="$BUILD_VERSION" \
             --dart-define-from-file="$RUNNER_TEMP/client-defines.json" >"$RUNNER_TEMP/flutter-build.log" 2>&1 || {
             echo "::error::Flutter macos release compilation failed"
             exit 1
           }
+
+      - name: Build with Shorebird
+        if: env.SHOREBIRD_MODE != ''
+        working-directory: frontend/appflowy_flutter
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+        run: python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird.py" macos build
+
+      - name: Stage desktop application
+        if: env.PACKAGE_APP == 'true'
+        working-directory: frontend/appflowy_flutter
+        run: |
           output="$GITHUB_WORKSPACE/$MACOS_APP_RELEASE_PATH"
           mkdir -p "$output"
           cp -R build/macos/Build/Products/Release/AppFlowy.app "$output/"
 
       - name: Check release payload
+        if: env.PACKAGE_APP == 'true'
         run: |
           python -I -B .github/scripts/verify_release_payload.py --directory "$MACOS_APP_RELEASE_PATH/AppFlowy.app"
 
       - name: Verify universal app
+        if: env.PACKAGE_APP == 'true'
         run: |
           app="$MACOS_APP_RELEASE_PATH/AppFlowy.app"
           test -d "$app"
@@ -119,9 +179,13 @@ jobs:
           # Check one slice per invocation for compatibility with LLVM lipo too.
           for arch in arm64 x86_64; do
             xcrun lipo "$app/Contents/MacOS/AppFlowy" -verify_arch "$arch"
+            if [[ "${SHOREBIRD_MODE:-}" == release ]]; then
+              xcrun lipo "$app/Contents/Frameworks/App.framework/App" -verify_arch "$arch"
+            fi
           done
 
       - name: Prepare architecture-specific apps
+        if: env.PACKAGE_APP == 'true'
         run: |
           set -euo pipefail
           mkdir -p "$MACOS_APP_RELEASE_PATH/universal"
@@ -134,6 +198,7 @@ jobs:
           done
 
       - name: Verify macOS update compatibility
+        if: env.PACKAGE_APP == 'true'
         run: |
           set -euo pipefail
           for arch in universal arm64 x86_64; do
@@ -143,11 +208,16 @@ jobs:
           done
 
       - name: Codesign AppFlowy
+        if: env.PACKAGE_APP == 'true'
         env:
           CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
           PASSWORD: ${{ secrets.P12_PASSWORD }}
           CODESIGN_ID: ${{ secrets.MACOS_CODESIGN_ID }}
         run: |
+          if [[ "$SHOREBIRD_MODE" == release && ( -z "$CERTIFICATE" || -z "$CODESIGN_ID" ) ]]; then
+            echo "::error::Missing Developer ID signing credentials for the Shorebird baseline"
+            exit 1
+          fi
           if [ -z "$CERTIFICATE" ]; then
             echo "⚠️ Skipping code signing - MACOS_CERTIFICATE_BASE64 not set"
             exit 0
@@ -163,6 +233,10 @@ jobs:
           rm -f "$RUNNER_TEMP/certificate.p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k action build.keychain
 
+          nested="$MACOS_ENTITLEMENTS_PATH"
+          if [[ "$SHOREBIRD_MODE" == release ]]; then
+            nested="$RUNNER_TEMP/nested.entitlements"
+          fi
           for arch in universal arm64 x86_64; do
             app="$MACOS_APP_RELEASE_PATH/$arch/AppFlowy.app"
             test -d "$app"
@@ -171,15 +245,21 @@ jobs:
               --options runtime \
               --timestamp \
               --deep \
-              --entitlements "$MACOS_ENTITLEMENTS_PATH" \
+              --entitlements "$nested" \
               --sign "$CODESIGN_ID" \
               "$app" \
               -v
+            if [[ "$SHOREBIRD_MODE" == release ]]; then
+              # Grant the extra memory entitlement to the main executable only.
+              /usr/bin/codesign --force --options runtime --timestamp \
+                --entitlements "$MACOS_ENTITLEMENTS_PATH" --sign "$CODESIGN_ID" "$app"
+            fi
             /usr/bin/codesign --verify --strict --deep -v "$app"
           done
           echo "✅ Code signing completed"
 
       - name: Create macOS DMGs
+        if: env.PACKAGE_APP == 'true'
         run: |
           brew install create-dmg
           for arch in universal arm64 x86_64; do
@@ -209,6 +289,7 @@ jobs:
           echo "✅ Universal, ARM64, and x86_64 DMGs created"
 
       - name: Notarize macOS DMGs
+        if: env.PACKAGE_APP == 'true'
         id: notarize
         env:
           USERNAME: ${{ secrets.MACOS_NOTARY_USER }}
@@ -216,6 +297,10 @@ jobs:
           PASSWORD: ${{ secrets.MACOS_NOTARY_PWD }}
         run: |
           if [[ -z "$USERNAME" || -z "$TEAM" || -z "$PASSWORD" ]]; then
+            if [[ "$SHOREBIRD_MODE" == release ]]; then
+              echo "::error::Missing notarization credentials for the Shorebird baseline"
+              exit 1
+            fi
             echo "No macOS notarization credentials configured"
             exit 0
           fi
@@ -246,20 +331,30 @@ jobs:
           done
 
       - name: Verify macOS DMGs
-        if: ${{ steps.notarize.outputs.available == 'true' }}
+        if: env.PACKAGE_APP == 'true' && steps.notarize.outputs.available == 'true'
         run: |
           for arch in universal arm64 x86_64; do
             xcrun stapler validate "$MACOS_APP_RELEASE_PATH/$MACOS_ASSET_PREFIX-$arch.dmg"
           done
 
       - name: Archive macOS apps
+        if: env.PACKAGE_APP == 'true'
         working-directory: ${{ env.MACOS_APP_RELEASE_PATH }}
         run: |
           for arch in universal arm64 x86_64; do
             (cd "$arch" && zip --symlinks -qr "../$MACOS_ASSET_PREFIX-$arch.zip" AppFlowy.app)
           done
 
+      - name: Publish the verified Shorebird baseline
+        id: register
+        if: env.SHOREBIRD_MODE == 'release'
+        working-directory: frontend/appflowy_flutter
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+        run: python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird.py" macos
+
       - name: Upload Universal ZIP artifact
+        if: env.PACKAGE_APP == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.MACOS_ASSET_PREFIX }}-universal.zip
@@ -267,6 +362,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Universal DMG artifact
+        if: env.PACKAGE_APP == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.MACOS_ASSET_PREFIX }}-universal.dmg
@@ -274,6 +370,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload ARM64 ZIP artifact
+        if: env.PACKAGE_APP == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.MACOS_ASSET_PREFIX }}-arm64.zip
@@ -281,6 +378,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload ARM64 DMG artifact
+        if: env.PACKAGE_APP == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.MACOS_ASSET_PREFIX }}-arm64.dmg
@@ -288,6 +386,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload x86_64 ZIP artifact
+        if: env.PACKAGE_APP == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.MACOS_ASSET_PREFIX }}-x86_64.zip
@@ -295,6 +394,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload x86_64 DMG artifact
+        if: env.PACKAGE_APP == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.MACOS_ASSET_PREFIX }}-x86_64.dmg
@@ -302,7 +402,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload macOS assets to Release
-        if: inputs.upload_url != ''
+        if: env.PACKAGE_APP == 'true' && inputs.upload_url != ''
         working-directory: ${{ env.MACOS_APP_RELEASE_PATH }}
         env:
           UPLOAD_URL: ${{ inputs.upload_url }}

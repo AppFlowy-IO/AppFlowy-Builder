@@ -162,6 +162,26 @@ class IOSRelease(unittest.TestCase):
             self.assertEqual(settings["CODE_SIGN_ENTITLEMENTS"], key)
             self.assertEqual(objects[key + "-Debug"]["buildSettings"]["CODE_SIGN_STYLE"], "Automatic")
 
+    def test_shorebird_uses_manual_profiles_and_keeps_exported_version(self):
+        (self.root / "pubspec.lock").write_text("locked")
+        (self.root / "pubspec.yaml").write_text("flutter:\n  assets:\n    - assets/\n")
+        self.ipa.write_bytes((self.root / "fixture.ipa").read_bytes())
+        self.stub("shorebird", """
+            [[ "$1 $2" == "release ios" && "$*" == *--no-upload* ]]
+            [[ "$*" == *--pub* && "$*" != *--obfuscate* && "$*" != *--split-debug-info* ]]
+            [[ "$*" == *--build-name=1.2.3* && "$*" == *--build-number=2* ]]
+            flutter build ipa "$@" > /dev/null
+            echo '{"status":"success","data":{"app_id":"aaaa0000-1111-4222-8333-444444444444",
+                "manifests":[{"platform":"ios","release_version":"1.2.3+2",
+                              "path":"build/shorebird/release-ios.json"}]}}'
+        """)
+        self.build(SHOREBIRD_MODE="release", FLUTTER_VERSION="3.44.9", SHOREBIRD_TOKEN="sensitive",
+                   INTERNAL_BUILD="0", SHOREBIRD_APP_ID="aaaa0000-1111-4222-8333-444444444444")
+        options = plistlib.loads((self.root / "flutter-options.plist").read_bytes())
+        self.assertFalse(options["manageAppVersionAndBuildNumber"])
+        self.assertEqual(options["signingStyle"], "manual")
+        self.assertCountEqual(options["provisioningProfiles"], PROFILES.values())
+
     def test_archive_only_exports_all_three_targets(self):
         self.build()
         self.assertEqual(self.options.read_bytes(), (self.root / "flutter-options.plist").read_bytes())

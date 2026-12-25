@@ -1,6 +1,10 @@
 name: Build AppFlowy Linux
 on:
   workflow_call:
+    outputs:
+      registration:
+        description: Verified Shorebird Linux x64 registration
+        value: ${{ jobs.register-linux.outputs.registration }}
     inputs:
       bundle:
         description: Private release input identifier
@@ -10,15 +14,31 @@ on:
         description: "Build Version"
         required: true
         type: string
+      build_number:
+        description: "Build Number"
+        required: true
+        type: string
       internal_build:
         description: "Internal Build Type"
         required: true
+        type: string
+      registration:
+        description: Original Shorebird app and release IDs for this patch
+        type: string
+        required: false
+        default: ''
+      shorebird:
+        description: Empty for Flutter, release for a baseline, dry-run or patch for staging
+        required: false
+        default: ''
         type: string
       upload_url:
         description: "Upload URL for release assets"
         required: false
         type: string
     secrets:
+      SHOREBIRD_TOKEN:
+        required: false
       BUILDER_CLIENT_DEFINES_JSON:
         required: true
       FIREBASE_OPTIONS_DART_BASE64:
@@ -33,33 +53,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-22.04
-            arch: x86_64
-            flutter_arch: x64
-            deb_arch: amd64
-            appimage_arch: x86_64
-            tarball_suffix: linux.tar.gz
-          - os: ubuntu-22.04-arm
-            arch: arm64
-            flutter_arch: arm64
-            deb_arch: arm64
-            appimage_arch: aarch64
-            tarball_suffix: linux-arm64.tar.gz
-    runs-on: ${{ matrix.os }}
+        # Shorebird 1.6.162 supports Linux x64 only. Keep ARM64 on Flutter.
+        arch: ${{ fromJSON((inputs.shorebird == 'dry-run' || inputs.shorebird == 'patch') && '["x86_64"]' || '["x86_64","arm64"]') }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
     env:
+      SHOREBIRD_REGISTRATION: ${{ inputs.registration }}
+      SHOREBIRD_MODE: ${{ matrix.arch == 'x86_64' && inputs.shorebird || '' }}
+      SHOREBIRD_APP_ID: ${{ vars.SHOREBIRD_APP_ID }}
+      SHOREBIRD_INTERNAL_APP_ID: ${{ vars.SHOREBIRD_INTERNAL_APP_ID }}
+      INTERNAL_BUILD: ${{ inputs.internal_build }}
+      RELEASE_BUNDLE: ${{ fromJSON(inputs.bundle)[matrix.arch] }}
+      PACKAGE_APP: ${{ inputs.shorebird == '' || inputs.shorebird == 'release' }}
       BUILD_VERSION: ${{ inputs.build_name }}
-      DEB_ARCH: ${{ matrix.deb_arch }}
-      APPFLOWY_LINUX_ARCH: ${{ matrix.appimage_arch }}
+      BUILD_NUMBER: ${{ inputs.build_number }}
+      DEB_ARCH: ${{ matrix.arch == 'arm64' && 'arm64' || 'amd64' }}
+      APPFLOWY_LINUX_ARCH: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}
       LINUX_APP_RELEASE_PATH: frontend/appflowy_flutter/product/${{ inputs.build_name }}/linux/Release
-      LINUX_ZIP_NAME: AppFlowy-${{ inputs.build_name }}-${{ matrix.tarball_suffix }}
+      LINUX_ZIP_NAME: AppFlowy-${{ inputs.build_name }}-${{ matrix.arch == 'arm64' && 'linux-arm64.tar.gz' || 'linux.tar.gz' }}
       LINUX_PACKAGE_DEB_NAME: AppFlowy-${{ inputs.build_name }}-linux-${{ matrix.arch }}.deb
       LINUX_PACKAGE_RPM_NAME: AppFlowy-${{ inputs.build_name }}-linux-${{ matrix.arch }}.rpm
-      LINUX_PACKAGE_TMP_RPM_NAME: AppFlowy-${{ inputs.build_name }}-2.${{ matrix.appimage_arch }}.rpm
+      LINUX_PACKAGE_TMP_RPM_NAME: AppFlowy-${{ inputs.build_name }}-2.${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}.rpm
       LINUX_PACKAGE_APPIMAGE_NAME: AppFlowy-${{ inputs.build_name }}-linux-${{ matrix.arch }}.AppImage
 
     steps:
-      - name: Check out Builder
+      - &checkout
+        name: Check out Builder
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -83,8 +101,17 @@ jobs:
           firebase_options: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
           client_defines: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
 
+      - &install_shorebird
+        name: Install Shorebird and its pinned Flutter SDK
+        if: env.SHOREBIRD_MODE != ''
+        uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867
+        with:
+          shorebird-version: '1.6.162'
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: false
+
       - name: Install Flutter
-        if: matrix.arch == 'x86_64'
+        if: matrix.arch == 'x86_64' && inputs.shorebird == ''
         uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -122,14 +149,17 @@ jobs:
           # Dependency calculation and direct AppImage packaging tools.
           sudo apt-get install -y dpkg-dev patchelf file desktop-file-utils libgtk-3-bin squashfs-tools zsync gnupg fakeroot strace
 
-      - name: Build AppFlowy
+      - name: Resolve desktop dependencies
         working-directory: frontend/appflowy_flutter
-        env:
-          FLUTTER_ARCH: ${{ matrix.flutter_arch }}
         run: |
           set -euo pipefail
           flutter config --enable-linux-desktop
           flutter pub get --enforce-lockfile
+
+      - name: Build AppFlowy
+        if: env.SHOREBIRD_MODE == ''
+        working-directory: frontend/appflowy_flutter
+        run: |
           trap 'dart run pdfrx:remove_wasm_modules --revert' EXIT
           dart run pdfrx:remove_wasm_modules
           flutter build linux --release --no-pub --build-name="$BUILD_VERSION" \
@@ -137,6 +167,23 @@ jobs:
             echo "::error::Flutter linux release compilation failed"
             exit 1
           }
+
+      - name: Build with Shorebird
+        if: env.SHOREBIRD_MODE != ''
+        working-directory: frontend/appflowy_flutter
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+        run: |
+          trap 'dart run pdfrx:remove_wasm_modules --revert' EXIT
+          dart run pdfrx:remove_wasm_modules
+          python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird.py" linux build
+
+      - name: Stage desktop application
+        if: env.PACKAGE_APP == 'true'
+        working-directory: frontend/appflowy_flutter
+        env:
+          FLUTTER_ARCH: ${{ matrix.arch == 'arm64' && 'arm64' || 'x64' }}
+        run: |
           bundle="build/linux/$FLUTTER_ARCH/release/bundle"
           test -x "$bundle/AppFlowy"
           cmp linux/flutter/dart_ffi/libdart_ffi.so "$bundle/lib/libdart_ffi.so"
@@ -146,10 +193,12 @@ jobs:
           cp -a "$bundle" "$output/AppFlowy"
 
       - name: Check release payload
+        if: env.PACKAGE_APP == 'true'
         run: |
           python -I -B .github/scripts/verify_release_payload.py --directory "$LINUX_APP_RELEASE_PATH/AppFlowy"
 
       - name: Validate Linux bundle
+        if: env.PACKAGE_APP == 'true'
         working-directory: frontend
         run: |
           python3 "$GITHUB_WORKSPACE/.github/scripts/linux_package.py" audit \
@@ -159,10 +208,12 @@ jobs:
             --bundle "appflowy_flutter/product/$BUILD_VERSION/linux/Release/AppFlowy"
 
       - name: Archive Asset
+        if: env.PACKAGE_APP == 'true'
         working-directory: ${{ env.LINUX_APP_RELEASE_PATH }}
         run: tar -czf "$LINUX_ZIP_NAME" AppFlowy
 
       - name: Compute .deb runtime dependencies
+        if: env.PACKAGE_APP == 'true'
         working-directory: frontend
         run: |
           python3 "$GITHUB_WORKSPACE/.github/scripts/linux_package.py" depends \
@@ -170,12 +221,14 @@ jobs:
             --control scripts/linux_distribution/deb/DEBIAN/control
 
       - name: Build Linux package (.deb)
+        if: env.PACKAGE_APP == 'true'
         working-directory: frontend
         run: |
           sh scripts/linux_distribution/deb/build_deb.sh "appflowy_flutter/product/$BUILD_VERSION/linux/Release" "$BUILD_VERSION" "$LINUX_PACKAGE_DEB_NAME"
           test "$(dpkg-deb -f "appflowy_flutter/product/$BUILD_VERSION/linux/Release/$LINUX_PACKAGE_DEB_NAME" Architecture)" = "$DEB_ARCH"
 
       - name: Build Linux package (.rpm)
+        if: env.PACKAGE_APP == 'true'
         working-directory: ${{ env.LINUX_APP_RELEASE_PATH }}
         run: |
           # Ubuntu 22.04 alien otherwise retains Debian's arm64 spelling,
@@ -185,6 +238,7 @@ jobs:
           test "$(rpm -qp --qf '%{ARCH}' "$LINUX_PACKAGE_RPM_NAME")" = "$APPFLOWY_LINUX_ARCH"
 
       - name: Build Linux package (.AppImage)
+        if: env.PACKAGE_APP == 'true'
         working-directory: frontend
         run: |
           set -euo pipefail
@@ -198,7 +252,33 @@ jobs:
           mv "AppFlowy-$BUILD_VERSION-$APPFLOWY_LINUX_ARCH.AppImage" \
             "appflowy_flutter/product/$BUILD_VERSION/linux/Release/$LINUX_PACKAGE_APPIMAGE_NAME"
 
+      # The tested x64 tarball supplies the executable. Only encrypted CLI
+      # metadata may cross jobs separately in this public repository.
+      - &install_handoff
+        name: Install the Linux registration dependencies
+        if: env.SHOREBIRD_MODE == 'release'
+        run: |
+          python -I -m pip install --only-binary=:all: -r scripts/requirements-update-validation.txt
+
+      - name: Seal Linux registration inputs
+        if: env.SHOREBIRD_MODE == 'release'
+        working-directory: frontend/appflowy_flutter
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+          LINUX_TARBALL: ${{ github.workspace }}/${{ env.LINUX_APP_RELEASE_PATH }}/${{ env.LINUX_ZIP_NAME }}
+        run: python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird_linux.py" seal
+
+      - name: Transfer sealed Linux registration inputs
+        if: env.SHOREBIRD_MODE == 'release'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: &registration_artifact linux-x64-registration
+          path: ${{ runner.temp }}/linux-registration.fernet
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Upload packaging test tools
+        if: env.PACKAGE_APP == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}-packaging-test-tools
@@ -207,24 +287,28 @@ jobs:
           if-no-files-found: error
 
       - name: Upload ZIP
+        if: env.PACKAGE_APP == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.LINUX_ZIP_NAME }}
           path: ${{ env.LINUX_APP_RELEASE_PATH }}/${{ env.LINUX_ZIP_NAME }}
 
       - name: Upload AppImage
+        if: env.PACKAGE_APP == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.LINUX_PACKAGE_APPIMAGE_NAME}}
           path: ${{ env.LINUX_APP_RELEASE_PATH }}/${{ env.LINUX_PACKAGE_APPIMAGE_NAME }}
 
       - name: Upload RPM
+        if: env.PACKAGE_APP == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.LINUX_PACKAGE_RPM_NAME }}
           path: ${{ env.LINUX_APP_RELEASE_PATH }}/${{ env.LINUX_PACKAGE_RPM_NAME }}
 
       - name: Upload DEB
+        if: env.PACKAGE_APP == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.LINUX_PACKAGE_DEB_NAME }}
@@ -235,6 +319,7 @@ jobs:
   # missing loaders, and the EGL abort previously accepted by the smoke jobs.
   archive-smoke-test:
     needs: build
+    if: inputs.shorebird == '' || inputs.shorebird == 'release'
     runs-on: ${{ matrix.os }}
     container: ubuntu:24.04
     strategy:
@@ -329,6 +414,7 @@ jobs:
   # Depends or extracting the .deb. Each job begins with standard Ubuntu repos.
   deb-install-test:
     needs: build
+    if: inputs.shorebird == '' || inputs.shorebird == 'release'
     runs-on: ${{ matrix.os }}
     container: ubuntu:${{ matrix.ubuntu }}
     strategy:
@@ -397,10 +483,8 @@ jobs:
 
   publish-linux:
     needs: [build, archive-smoke-test, deb-install-test]
-    if: inputs.upload_url != ''
+    if: inputs.upload_url != '' && (inputs.shorebird == '' || inputs.shorebird == 'release')
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
     env:
       BUILD_VERSION: ${{ inputs.build_name }}
       RELEASE_UPLOAD_URL: ${{ inputs.upload_url }}
@@ -432,3 +516,50 @@ jobs:
               --data-binary "@$filepath" \
               "$upload_url?name=$encoded_filename"
           done
+
+  # Register once, after both architectures pass all smoke tests and all
+  # eight packages reach the release draft. Never rebuild for registration.
+  register-linux:
+    needs: [build, archive-smoke-test, deb-install-test, publish-linux]
+    if: inputs.shorebird == 'release' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      registration: ${{ steps.register.outputs.registration }}
+    env:
+      SHOREBIRD_MODE: ${{ inputs.shorebird }}
+      SHOREBIRD_APP_ID: ${{ vars.SHOREBIRD_APP_ID }}
+      SHOREBIRD_INTERNAL_APP_ID: ${{ vars.SHOREBIRD_INTERNAL_APP_ID }}
+      INTERNAL_BUILD: ${{ inputs.internal_build }}
+      RELEASE_BUNDLE: ${{ fromJSON(inputs.bundle).x86_64 }}
+      BUILD_VERSION: ${{ inputs.build_name }}
+      BUILD_NUMBER: ${{ inputs.build_number }}
+    steps:
+      - *checkout
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - *install_handoff
+      - name: Download sealed registration inputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: *registration_artifact
+          path: ${{ runner.temp }}
+      - name: Download the tested x64 tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: AppFlowy-${{ inputs.build_name }}-linux.tar.gz
+          path: ${{ runner.temp }}
+      - name: Restore the tested Linux bundle and manifest
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+          LINUX_TARBALL: ${{ runner.temp }}/AppFlowy-${{ inputs.build_name }}-linux.tar.gz
+        run: python -I -B .github/scripts/shorebird_linux.py restore
+      - *install_shorebird
+      - name: Publish the verified Shorebird baseline
+        id: register
+        working-directory: ${{ runner.temp }}/linux-registration
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+        run: python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird.py" linux
