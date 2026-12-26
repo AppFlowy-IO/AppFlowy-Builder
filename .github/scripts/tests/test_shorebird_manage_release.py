@@ -1,9 +1,11 @@
 """Validate Shorebird dispatch, release boundaries and CLI calls without contacting services."""
 
+from contextlib import redirect_stdout
 import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,7 @@ WORKFLOWS = SCRIPTS.parent / "workflows"
 sys.path.insert(0, str(SCRIPTS))
 import release_input
 import shorebird_manage
+from test_prebuilt_platforms import evaluate
 
 
 class ShorebirdPlanTests(unittest.TestCase):
@@ -127,22 +130,26 @@ class ShorebirdPlanTests(unittest.TestCase):
             self.assertEqual(build["uses"], patch_job["uses"])
             self.assertEqual(build["with"]["shorebird"], "${{ needs.prepare.outputs.shorebird }}")
             self.assertIn("needs.prepare.outputs.upload_url != ''", build["if"])
-            self.assertIn("shorebird == 'release'", build["secrets"]["SHOREBIRD_TOKEN"])
             self.assertIn("shorebird == 'patch'", patch_job["if"])
             self.assertIn("shorebird == 'dry-run'", patch_job["if"])
-            self.assertEqual(patch_job["permissions"], {"contents": "read", "id-token": "write"})
-            self.assertIn("SHOREBIRD_TOKEN", patch_job["secrets"])
+            self.assertEqual(patch_job["permissions"], {"contents": "read", "id-token": "write", "actions": "read"})
+            for caller in (build, patch_job):
+                self.assertEqual(caller["secrets"]["SHOREBIRD_TOKEN"], "${{ secrets.SHOREBIRD_TOKEN }}")
             self.assertNotRegex(str(patch_job["secrets"]), "KEYSTORE|PASSWORD|CERTIFICATE|PROVISION_PROFILE|NOTARY|CODESIGN")
             workflow = yaml.safe_load((WORKFLOWS / (platform + ".yaml")).read_text())
             secrets = workflow[True]["workflow_call"]["secrets"]
             required = {name for name, spec in secrets.items() if spec["required"]}
             self.assertTrue(required <= patch_job["secrets"].keys() <= secrets.keys())
-            # A reusable job cannot elevate the patch caller's token, even
-            # when the job itself runs only on a normal release.
+            # A reusable job cannot elevate either caller's token, even when
+            # the job itself runs only on a normal release.
+            levels = ["none", "read", "write"]
             for child in workflow["jobs"].values():
-                permissions = child.get("permissions", workflow.get("permissions", {}))
-                self.assertNotEqual(permissions.get("contents"), "write")
-        for platform, version in (("ios", "1"), ("macos", "${{ needs.prepare.outputs.version }}"),
+                for scope, wanted in child.get("permissions", workflow.get("permissions", {})).items():
+                    for caller in (build, patch_job):
+                        self.assertLessEqual(levels.index(wanted),
+                                             levels.index(caller["permissions"].get(scope, "none")), (platform, scope))
+        for platform, version in (("ios", "${{ needs.prepare.outputs.internal_build == '1' && '1' || '2' }}"),
+                                  ("macos", "${{ needs.prepare.outputs.version }}"),
                                   ("windows", "3"), ("linux", "4")):
             self.assertEqual(jobs["patch-" + platform]["with"]["build_number"], version)
 
@@ -166,24 +173,45 @@ class ManagePatchTests(unittest.TestCase):
                            patch_number=7, changed=True, track="stable",
                            patches=[dict(self.before, channel="stable", rollout_percentage=0.25)])
 
-    def run_manage(self, *, live=None, live_release=None, **changes):
+    def run_manage(self, *, live=None, live_release=None, listed=None, refused=None, unreadable=None, **changes):
         # Shorebird 1.6.162 commands/patches/* emit a ReleasePatch per platform.
-        # info only returns patch + patches, mutations also echo the target.
+        # list only returns patches, info adds patch, mutations also echo the target.
         def response(command, data):
-            if "patches" in data:
+            if "patches" in data and command != "patches list":
                 data = dict(data, patch=data["patches"][0] if data["patches"] else None)
-            meta = dict(command=command, version="1.6.162")
-            return subprocess.CompletedProcess([], 0, json.dumps(dict(status="success", data=data, meta=meta)))
+            return command, 0, dict(status="success", data=data)
 
+        def refusal(command, api_code):
+            # reportApiError in shorebird_command.dart keeps the server's code as
+            # api_code, adds the server's own words to message and exits with 70.
+            error = dict(code="software_error", message="Failed to set track. sensitive", api_code=api_code)
+            return command, 70, dict(status="error", error=error)
+
+        operation = changes.get("OPERATION", "promote")
+        mutation = "patches " + operation
         replies = [
             response("releases info", {"release": self.release}),
             response("patches info", {"patches": [self.before]}),
-            response("patches " + changes.get("OPERATION", "promote"), self.result),
+            refusal(mutation, refused) if refused else response(mutation, self.result),
             response("releases info", {"release": live_release if live_release is not None else self.release}),
             response("patches info", {"patches": [live] if live else self.result["patches"]}),
         ]
+        if operation == "promote":
+            replies.insert(2, response("patches list", {"patches": [self.before] if listed is None else listed}))
+        elif operation == "rollback":
+            replies.append(response("patches list", {"patches": self.result["patches"] if listed is None else listed}))
+        if unreadable:
+            last = max(i for i, reply in enumerate(replies) if reply[0] == unreadable)
+            replies[last] = refusal(unreadable, "fetch_failed")
+
+        def cli(args, **options):
+            command, status, envelope = replies.pop(0)
+            self.assertEqual(args[1:3], command.split())
+            envelope["meta"] = dict(command=command, version="1.6.162")
+            return subprocess.CompletedProcess(args, status, json.dumps(envelope))
+
         with patch.dict(os.environ, {**self.env, **changes}, clear=True), \
-                patch.object(subprocess, "run", side_effect=replies) as self.cli:
+                patch.object(subprocess, "run", side_effect=cli) as self.cli:
             shorebird_manage.manage()
         return [c.args[0] for c in self.cli.call_args_list]
 
@@ -195,16 +223,60 @@ class ManagePatchTests(unittest.TestCase):
                          ["android", "ios", "macos", "windows", "linux"])
         job = flow["jobs"]["manage"]
         self.assertEqual(job["environment"], "shorebird-production")
-        self.assertIn("github.ref == 'refs/heads/main'", job["if"])
+        self.assertIn("startsWith(github.ref, 'refs/tags/builder-v')", job["if"])
+        self.assertNotIn("main", job["if"])
+        self.assertIn("github.run_attempt == 1", job["if"])
+        # The JSON that the script reads was checked against this CLI version.
+        setup, = (step for step in job["steps"] if step.get("uses", "").startswith("shorebirdtech/setup-shorebird@"))
+        self.assertEqual(setup["with"]["shorebird-version"], "1.6.162")
         env = job["steps"][-1]["env"]
         inputs = flow[True]["workflow_dispatch"]["inputs"]
         self.assertTrue(inputs["registration"]["required"])
         self.assertTrue(inputs["expected_sha"]["required"])
         for name in inputs.keys() - {"expected_sha"}:
             self.assertEqual(env[name.upper()], "${{ inputs." + name + " }}")
-        self.assertNotIn("SHOREBIRD_TOKEN", str(job["steps"][:-1]))
+        self.assertNotIn("secrets.", str(job["steps"][:-1]))
 
-    def test_dispatch_must_fail_before_checkout_if_main_moved(self):
+    def test_missing_key_names_the_environment_and_secret_to_set(self):
+        job = yaml.safe_load((WORKFLOWS / "shorebird_manage.yml").read_text())["jobs"]["manage"]
+        self.assertEqual(job["steps"][-1]["env"]["SHOREBIRD_TOKEN"], "${{ secrets.SHOREBIRD_MANAGE_TOKEN }}")
+        for operation, percentage in (("promote", "5"), ("rollback", "")):
+            with self.assertRaisesRegex(SystemExit, "SHOREBIRD_MANAGE_TOKEN") as stopped:
+                self.run_manage(SHOREBIRD_TOKEN="", OPERATION=operation, PERCENTAGE=percentage)
+            self.assertIn(job["environment"], str(stopped.exception))
+            # GitHub creates a missing environment without any protection.
+            self.assertIn("as the README describes", str(stopped.exception))
+            self.cli.assert_not_called()
+
+    def test_rollback_never_waits_for_or_cancels_another_run(self):
+        slot = yaml.safe_load((WORKFLOWS / "shorebird_manage.yml").read_text())["concurrency"]
+        self.assertIs(slot["cancel-in-progress"], False)
+
+        def group(operation, run_id, **changes):
+            target = dict(internal_build="0", platform="ios", release_version="0.16.0+2", patch_number="7")
+            return evaluate(slot["group"], operation=operation, run_id=str(run_id),
+                            format=lambda text, *values: text.format(*values), **(target | changes))
+
+        self.assertEqual(group("promote", 1), group("rollout", 2))
+        for change in (dict(internal_build="1"), dict(platform="macos"), dict(release_version="0.16.1+2"),
+                       dict(patch_number="8")):
+            self.assertNotEqual(group("promote", 1), group("promote", 1, **change))
+        # A wrong second request must not cancel a rollback that was approved.
+        self.assertEqual(len({group("promote", 1), group("rollback", 2), group("rollback", 3)}), 3)
+
+    def test_job_outlasts_all_of_its_commands(self):
+        limit = yaml.safe_load((WORKFLOWS / "shorebird_manage.yml").read_text())["jobs"]["manage"]["timeout-minutes"]
+        self.run_manage()
+        promotion = [call.kwargs["timeout"] for call in self.cli.call_args_list]
+        # The first command may download the SDK that the CLI needs.
+        self.assertGreater(promotion[0], promotion[1])
+        self.result.pop("track")
+        self.result.update(patches=[dict(self.before, is_rolled_back=True)], action="rollback")
+        self.run_manage(OPERATION="rollback", PERCENTAGE="")
+        rollback = [call.kwargs["timeout"] for call in self.cli.call_args_list]
+        self.assertLess(max(sum(promotion), sum(rollback)), limit * 60)
+
+    def test_dispatch_must_fail_before_checkout_if_the_tag_moved(self):
         job = yaml.safe_load((WORKFLOWS / "shorebird_manage.yml").read_text())["jobs"]["manage"]
         guard = job["steps"][0]
         self.assertNotIn("expected_sha", job["if"])
@@ -226,6 +298,7 @@ class ManagePatchTests(unittest.TestCase):
         self.assertEqual(self.run_manage(), [
             lookup,
             ["shorebird", "patches", "info", *args, "--json"],
+            ["shorebird", "patches", "list", args[0], args[2], "--json"],
             ["shorebird", "patches", "promote", *args, "--track=stable", "--rollout=0.25", "--json"],
             lookup,
             ["shorebird", "patches", "info", *args, "--json"],
@@ -253,9 +326,15 @@ class ManagePatchTests(unittest.TestCase):
             self.assertEqual(calls[2], ["shorebird", "patches", "rollback", "--app-id=" + self.result["app_id"],
                                         "--platforms=ios", "--release-version=0.16.0+1", "--patch-number=7", "--json"])
         self.assertIn("already applied", self.summary.read_text())
+        # Internal devices follow the staging track.
+        self.assertIn("left on staging", self.summary.read_text())
+        with self.assertRaisesRegex(SystemExit, "original build number"):
+            self.run_manage(OPERATION="rollback", PERCENTAGE="", INTERNAL_BUILD="1", PLATFORM="ios",
+                            RELEASE_VERSION="0.16.0+2", REGISTRATION=self.result["app_id"] + "/91")
+        self.cli.assert_not_called()
 
-    def test_desktop_management_requires_matching_platform_and_build(self):
-        for platform, build in (("macos", "0.16.0"), ("windows", "3"), ("linux", "4")):
+    def test_management_requires_matching_platform_and_build(self):
+        for platform, build in (("ios", "2"), ("macos", "0.16.0"), ("windows", "3"), ("linux", "4")):
             version = f"0.16.0+{build}"
             self.release.update(version=version, platforms={platform: {"status": "active"}})
             self.before.update(platform=platform)
@@ -263,17 +342,27 @@ class ManagePatchTests(unittest.TestCase):
             self.result.update(release_version=version)
             for command in self.run_manage(PLATFORM=platform, RELEASE_VERSION=version):
                 if command[1] == "patches":
-                    self.assertIn(f"--platforms={platform}", command)
+                    # The CLI refuses --platforms for patches list.
+                    self.assertEqual(f"--platforms={platform}" in command, command[2] != "list")
                 self.assertIn(f"--release-version={version}", command)
-            with self.assertRaises(SystemExit):
+            with self.assertRaisesRegex(SystemExit, "original build number"):
                 self.run_manage(PLATFORM=platform, RELEASE_VERSION="0.16.0+1")
+            self.cli.assert_not_called()
+
+    def test_internal_builds_cannot_be_promoted(self):
+        internal = self.env["SHOREBIRD_INTERNAL_APP_ID"]
+        self.release.update(app_id=internal)
+        self.result.update(app_id=internal)
+        for operation in ("promote", "rollout"):
+            with self.assertRaisesRegex(SystemExit, "only support rollback"):
+                self.run_manage(OPERATION=operation, INTERNAL_BUILD="1", REGISTRATION=internal + "/91")
             self.cli.assert_not_called()
 
     def test_invalid_inputs_never_run_cli(self):
         bad = [dict(OPERATION="rollforward"), dict(OPERATION="rollback"), dict(INTERNAL_BUILD="1"),
                dict(PLATFORM="ios"), dict(PLATFORM="android,ios"), dict(RELEASE_VERSION="latest"),
                dict(RELEASE_VERSION="0.16.0+1\n"), dict(PATCH_NUMBER="0"), dict(PATCH_NUMBER="1 --track=beta"),
-               dict(SHOREBIRD_APP_ID=self.env["SHOREBIRD_INTERNAL_APP_ID"]), dict(SHOREBIRD_TOKEN="")]
+               dict(SHOREBIRD_APP_ID=self.env["SHOREBIRD_INTERNAL_APP_ID"])]
         bad += [dict(PERCENTAGE=value) for value in ("", "0", "100.01", "-1", "0.001", "nan", "1e2", "25%")]
         bad += [dict(REGISTRATION=value) for value in ("", self.env["REGISTRATION"].upper(), "bad/91")]
         bad += [dict(REGISTRATION=self.env["SHOREBIRD_APP_ID"] + "/" + value)
@@ -300,7 +389,7 @@ class ManagePatchTests(unittest.TestCase):
             self.assertEqual(self.cli.call_count, 1)
         with self.assertRaisesRegex(SystemExit, "registration"):
             self.run_manage(live_release=dict(self.release, id=92))
-        self.assertEqual(self.cli.call_count, 4)
+        self.assertEqual(self.cli.call_count, 5)
         self.assertFalse(self.summary.exists())
 
     def test_verify_track_before_mutation_and_identity_after_it(self):
@@ -315,17 +404,119 @@ class ManagePatchTests(unittest.TestCase):
             self.run_manage(OPERATION="rollout", PERCENTAGE="99")
         self.assertEqual(self.cli.call_count, 2)
         for bad in (dict(app_id="another"), dict(track="beta"), dict(patches=[]), dict(patches=[self.before, self.before]),
-                    dict(patches=[dict(self.before, id=321)]), dict(release_version="0.16.0+2")):
-            with patch.dict(self.result, bad), self.assertRaises(SystemExit):
+                    dict(patches=[dict(self.before, id=321)]), dict(release_version="0.16.0+2"),
+                    dict(patch_number=8), dict(patch_number="7"), dict(patch_number=None),
+                    dict(changed="true"), dict(changed=None)):
+            with self.subTest(bad=bad), patch.dict(self.result, bad), self.assertRaises(SystemExit):
                 self.run_manage()
+            self.assertEqual(self.cli.call_count, 4)
+        # Rollout and rollback replies name their action instead of a track.
+        self.result.pop("track")
+        self.before.update(channel="stable")
+        for operation, percentage in (("rollout", "100"), ("rollback", "")):
+            for action in (None, "rollforward"):
+                self.result.update(action=action)
+                with self.subTest(operation=operation, action=action), \
+                        self.assertRaisesRegex(SystemExit, "Unexpected Shorebird result"):
+                    self.run_manage(OPERATION=operation, PERCENTAGE=percentage)
+                self.assertEqual(self.cli.call_count, 3)
+        self.assertFalse(self.summary.exists())
+
+    def test_change_must_be_live_before_it_is_reported(self):
+        # The CLI builds its success reply from the request, so only the state
+        # read back afterwards shows what the server did.
+        promoted = self.result["patches"][0]
+        for wrong in (dict(channel="staging"), dict(rollout_percentage=100), dict(id=124), dict(is_rolled_back=True)):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(SystemExit, "Change unconfirmed"):
+                self.run_manage(live=dict(promoted, **wrong))
+            self.assertEqual(self.cli.call_count, 6)
+        self.result.pop("track")
+        self.result.update(patches=[dict(self.before, is_rolled_back=True)], action="rollback")
+        for wrong in (dict(is_rolled_back=False), dict(id=124)):
+            with self.subTest(rollback=wrong), self.assertRaisesRegex(SystemExit, "Change unconfirmed"):
+                self.run_manage(OPERATION="rollback", PERCENTAGE="", live=dict(self.result["patches"][0], **wrong))
+            self.assertEqual(self.cli.call_count, 5)
+        self.assertFalse(self.summary.exists())
+
+    def test_unconfirmed_change_is_not_reported_as_refused(self):
+        promoted = dict(self.result)
+        rollback = dict(self.result, patches=[dict(self.before, is_rolled_back=True)], action="rollback")
+        rollback.pop("track")
+        for operation, percentage, result in (("promote", "0.25", promoted), ("rollback", "", rollback)):
+            self.result = result
+            for command in ("releases info", "patches info"):
+                with self.subTest(operation=operation, command=command), \
+                        self.assertRaisesRegex(SystemExit, "accepted the change, but it could not be confirmed"):
+                    self.run_manage(OPERATION=operation, PERCENTAGE=percentage, unreadable=command)
+        self.assertFalse(self.summary.exists())
+
+    def test_rollback_names_the_patch_that_devices_get_next(self):
+        self.result.pop("track")
+        self.result.update(patches=[dict(self.before, is_rolled_back=True)], action="rollback")
+        older = dict(self.before, id=120, number=5, channel="stable")
+        gone = [dict(older, is_rolled_back=True), dict(older, channel="staging"), dict(older, platform="ios")]
+        for listed, note in (([dict(older, number=4), older, *gone], "Patch 5 is now the highest active patch on stable"),
+                             (gone, "No active patch is left on stable, so devices return to the released app"),
+                             ([None], "Check in the Shorebird console which patch devices get now")):
+            with self.subTest(note=note):
+                self.run_manage(OPERATION="rollback", PERCENTAGE="", listed=listed)
+                self.assertRegex(self.summary.read_text(), "rolled back. " + note)
+            self.summary.unlink()
+        # The rollback is done, so a failing extra lookup must not turn it red.
+        self.run_manage(OPERATION="rollback", PERCENTAGE="", unreadable="patches list")
+        self.assertIn("Check in the Shorebird console", self.summary.read_text())
+
+    def test_older_patch_cannot_replace_a_newer_live_one(self):
+        # patches list has no platform filter and returns a row per track.
+        newer = dict(self.before, id=130, number=8, channel="stable")
+        waiting = {key: value for key, value in newer.items() if key != "channel"}
+        others = [dict(newer, number=6), dict(newer, is_rolled_back=True), dict(newer, channel="staging"),
+                  dict(newer, platform="ios"), waiting]
+        self.run_manage(listed=[self.before, *others])
+        self.assertIn("stable at 0.25%", self.summary.read_text())
+        self.summary.unlink()
+        for listed, number in (([newer], 8), ([*others, newer, dict(newer, number=12)], 12)):
+            with self.subTest(number=number), self.assertRaisesRegex(SystemExit, f"Roll back patch {number} first"):
+                self.run_manage(listed=listed)
+            self.assertEqual(self.cli.call_count, 3)
+        for listed in ({}, [None], [dict(newer, number="8")], [dict(newer, is_rolled_back=None)], [dict(newer, platform=None)]):
+            with self.subTest(listed=listed), self.assertRaisesRegex(SystemExit, "unexpected patch list"):
+                self.run_manage(listed=listed)
             self.assertEqual(self.cli.call_count, 3)
         self.assertFalse(self.summary.exists())
 
-    def test_pending_promotion_is_not_reported_as_live(self):
-        with self.assertRaisesRegex(SystemExit, "pending approvals"):
-            self.run_manage(live=self.before)
-        self.assertEqual(self.cli.call_count, 5)
+    def test_known_flutter_problem_is_shown_before_a_promotion(self):
+        issue = dict(summary="sensitive", details="sensitive", fixed_in_revision="b" * 40, fixed_in_version="3.50.9")
+        for found in (None, issue):
+            self.release["flutter_revision_issue"] = found
+            for refused in (None, "forbidden_role"):
+                output = io.StringIO()
+                with self.subTest(found=found, refused=refused), redirect_stdout(output):
+                    if refused:
+                        with self.assertRaises(SystemExit):
+                            self.run_manage(refused=refused)
+                    else:
+                        self.run_manage()
+                self.assertEqual(bool(re.search(r"(?m)^::warning::.*3\.50\.9", output.getvalue())), bool(found))
+                self.assertNotIn("sensitive", output.getvalue())
+
+    def test_requested_approval_is_not_reported_as_live(self):
+        # A protected track answers 409 and moves nothing (openapi.yaml, promotePatch).
+        with self.assertRaisesRegex(SystemExit, "goes live at 0.25%") as stopped:
+            self.run_manage(refused="patch_approval_required")
+        self.assertNotIn("sensitive", str(stopped.exception))
+        self.assertEqual(self.cli.call_count, 4)
         self.assertFalse(self.summary.exists())
+        # Other refusals must not read like a pending approval.
+        with self.assertRaises(SystemExit) as stopped:
+            self.run_manage(refused="forbidden_role")
+        self.assertNotIn("goes live", str(stopped.exception))
+        # Follow the advice in the message once the patch was approved.
+        self.before.update(channel="stable", rollout_percentage=0.25)
+        self.result.pop("track")
+        self.result.update(action="rollout", changed=False)
+        self.run_manage(OPERATION="rollout")
+        self.assertIn("already applied", self.summary.read_text())
 
 
 if __name__ == "__main__":

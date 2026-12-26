@@ -32,6 +32,11 @@ on:
         required: false
         default: ''
         type: string
+      targets:
+        description: Every platform in this release, separated by spaces
+        required: false
+        default: ''
+        type: string
       upload_url:
         description: "Upload URL for release assets"
         required: false
@@ -74,6 +79,10 @@ jobs:
       CL: "/D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS"
 
     runs-on: windows-latest
+    # This includes up to 150 minutes of waiting for the other platforms.
+    timeout-minutes: 240
+    # An empty name means no environment, so ordinary builds use none.
+    environment: ${{ inputs.shorebird != '' && 'shorebird-release' || '' }}
 
     steps:
       - name: Check out Builder
@@ -86,7 +95,6 @@ jobs:
         with:
           ts_client_id: ${{ vars.BUILDER_TS_CLIENT_ID }}
           ts_audience: ${{ vars.BUILDER_TS_AUDIENCE }}
-          bundle_origin: ${{ vars.BUILDER_BUNDLE_ORIGIN }}
           target: windows-x86_64
           bundle: ${{ inputs.bundle }}
           version: ${{ inputs.build_name }}
@@ -100,9 +108,14 @@ jobs:
           firebase_options: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
           client_defines: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
 
+      - name: Prepare Windows Shorebird build
+        if: env.SHOREBIRD_MODE != ''
+        working-directory: frontend/appflowy_flutter
+        run: python -I -B "$env:GITHUB_WORKSPACE/.github/scripts/shorebird.py" windows prepare
+
       - name: Install Shorebird and its pinned Flutter SDK
         if: env.SHOREBIRD_MODE != ''
-        uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867
+        uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867 # v1.5.0
         with:
           shorebird-version: '1.6.162'
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -110,7 +123,7 @@ jobs:
 
       - name: Install Flutter
         if: env.SHOREBIRD_MODE == ''
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -193,7 +206,7 @@ jobs:
 
       - name: Archive Asset
         if: env.PACKAGE_APP == 'true'
-        uses: vimtor/action-zip@v1
+        uses: vimtor/action-zip@5f1c4aa587ea41db1110df6a99981dbe19cee310 # v1
         with:
           files: ${{ env.WINDOWS_APP_RELEASE_PATH }}\
           dest: ${{ env.WINDOWS_APP_RELEASE_PATH }}\${{ env.WINDOWS_ZIP_NAME }}
@@ -226,24 +239,16 @@ jobs:
 
       - name: Preserve Windows PDF validation evidence
         if: env.PACKAGE_APP == 'true' && always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-pdf-release-smoke
           path: ${{ runner.temp }}/windows-pdf-release
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Publish the verified Shorebird baseline
-        id: register
-        if: env.SHOREBIRD_MODE == 'release'
-        working-directory: frontend/appflowy_flutter
-        env:
-          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
-        run: python -I -B "$env:GITHUB_WORKSPACE/.github/scripts/shorebird.py" windows
-
       - name: Upload EXE
         if: env.PACKAGE_APP == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ env.WINDOWS_INSTALLER_NAME }}.exe
           path: ${{ env.WINDOWS_APP_RELEASE_PATH }}\Output\${{ env.WINDOWS_INSTALLER_NAME }}.exe
@@ -267,7 +272,7 @@ jobs:
 
       - name: Upload ZIP
         if: env.PACKAGE_APP == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ env.WINDOWS_ZIP_NAME }}
           path: ${{ env.WINDOWS_APP_RELEASE_PATH }}/${{ env.WINDOWS_ZIP_NAME }}
@@ -288,3 +293,26 @@ jobs:
             -H "Content-Type: application/octet-stream" \
             --data-binary "@$filepath" \
             "${UPLOAD_URL%%\{*}?name=$encoded_filename"
+
+      # Shorebird accepts each version once per platform, and a hotfix cannot
+      # repair native code. Nothing before this step has started the app.
+      - name: Check that the app starts and stays open
+        if: env.SHOREBIRD_MODE == 'release'
+        run: python -I -B .github/scripts/start_check.py "$env:WINDOWS_APP_RELEASE_PATH\AppFlowy\AppFlowy.exe"
+
+      # Shorebird accepts each version once per platform. Register only after
+      # every selected platform has passed its build, checks and uploads.
+      - name: Wait for every selected platform
+        if: env.SHOREBIRD_MODE == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGETS: ${{ inputs.targets }}
+        run: python -I -B "$env:GITHUB_WORKSPACE/.github/scripts/shorebird_wait.py"
+
+      - name: Publish the verified Shorebird baseline
+        id: register
+        if: env.SHOREBIRD_MODE == 'release'
+        working-directory: frontend/appflowy_flutter
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+        run: python -I -B "$env:GITHUB_WORKSPACE/.github/scripts/shorebird.py" windows

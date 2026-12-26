@@ -75,8 +75,10 @@ def main():
             app, = (p for p in candidates if p.is_file())
             os.environ["APP_PATH"] = str(app)
             os.environ["SOURCE_VERSION"] = version
-            checked(*powershell, "if ([version](Get-Item -LiteralPath $env:APP_PATH).VersionInfo.ProductVersion -notin "
-                    "([version]$env:SOURCE_VERSION, [version]($env:SOURCE_VERSION+'.0'))) { exit 1 }")
+            # A Shorebird release reports X.Y.Z+3, and [version] cannot parse the
+            # build number, so compare only the part before the plus sign.
+            checked(*powershell, "if ([version]((Get-Item -LiteralPath $env:APP_PATH).VersionInfo.ProductVersion "
+                    "-split '\\+')[0] -notin ([version]$env:SOURCE_VERSION, [version]($env:SOURCE_VERSION+'.0'))) { exit 1 }")
     (evidence / "previous-release.json").write_text(json.dumps({**record, "sha256": checksum, "path": str(app)}, indent=2))
     with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
         print(f"APP_PATH={app}", file=env)

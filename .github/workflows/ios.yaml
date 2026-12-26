@@ -32,6 +32,11 @@ on:
         required: false
         default: ''
         type: string
+      targets:
+        description: Every platform in this release, separated by spaces
+        required: false
+        default: ''
+        type: string
       upload_url:
         description: "Upload URL for release assets"
         required: false
@@ -67,12 +72,17 @@ jobs:
     outputs:
       registration: ${{ steps.register.outputs.registration }}
     name: ios-arm64
-    runs-on: macos-26-intel
+    runs-on: ${{ inputs.shorebird != '' && 'macos-26' || 'macos-26-intel' }}
+    # This includes up to 150 minutes of waiting for the other platforms.
+    timeout-minutes: 240
+    # An empty name means no environment, so ordinary builds use none.
+    environment: ${{ inputs.shorebird != '' && 'shorebird-release' || '' }}
     env:
       SHOREBIRD_REGISTRATION: ${{ inputs.registration }}
       SHOREBIRD_MODE: ${{ inputs.shorebird }}
       SHOREBIRD_APP_ID: ${{ vars.SHOREBIRD_APP_ID }}
       SHOREBIRD_INTERNAL_APP_ID: ${{ vars.SHOREBIRD_INTERNAL_APP_ID }}
+      SHOREBIRD_MIN_LINK_PERCENTAGE: ${{ vars.SHOREBIRD_MIN_LINK_PERCENTAGE }}
       INTERNAL_BUILD: ${{ inputs.internal_build }}
       RELEASE_BUNDLE: ${{ inputs.bundle }}
       PACKAGE_APP: ${{ inputs.shorebird == '' || inputs.shorebird == 'release' }}
@@ -90,7 +100,6 @@ jobs:
         with:
           ts_client_id: ${{ vars.BUILDER_TS_CLIENT_ID }}
           ts_audience: ${{ vars.BUILDER_TS_AUDIENCE }}
-          bundle_origin: ${{ vars.BUILDER_BUNDLE_ORIGIN }}
           target: ios-arm64
           bundle: ${{ inputs.bundle }}
           version: ${{ inputs.build_name }}
@@ -106,9 +115,11 @@ jobs:
           google_services: ${{ secrets.IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64 }}
           sentry_dsn: ${{ secrets.SENTRY_DSN }}
 
-      - uses: maxim-lobanov/setup-xcode@v1
+      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
-          xcode-version: latest-stable
+          # Another Xcode changes the native files, and Shorebird then refuses
+          # the patch. Keep releases and their patches on one version.
+          xcode-version: ${{ inputs.shorebird != '' && '26.6' || 'latest-stable' }}
 
       - name: Verify Xcode and iOS SDK version
         run: |
@@ -137,9 +148,14 @@ jobs:
           fi
         shell: bash
 
+      - name: Prepare iOS Shorebird build
+        if: inputs.shorebird != ''
+        working-directory: frontend/appflowy_flutter
+        run: python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird.py" ios prepare
+
       - name: Install Shorebird and its pinned Flutter SDK
         if: inputs.shorebird != ''
-        uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867
+        uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867 # v1.5.0
         with:
           shorebird-version: '1.6.162'
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -147,7 +163,7 @@ jobs:
 
       - name: Install Flutter
         if: inputs.shorebird == ''
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -226,17 +242,9 @@ jobs:
         run: |
           python -I -B .github/scripts/verify_release_payload.py --archive "frontend/appflowy_flutter/build/ios/distribution/AppFlowy-$BUILD_VERSION.ipa"
 
-      - name: Publish the verified Shorebird baseline
-        id: register
-        if: inputs.shorebird == 'release'
-        working-directory: frontend/appflowy_flutter
-        env:
-          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
-        run: python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird.py" ios
-
       - name: Upload IPA
         if: env.PACKAGE_APP == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: AppFlowy-${{ inputs.build_name }}.ipa
           path: frontend/appflowy_flutter/build/ios/distribution/AppFlowy-${{ inputs.build_name }}.ipa
@@ -273,9 +281,12 @@ jobs:
           fi
           echo "enabled=$ENABLED" >> "$GITHUB_OUTPUT"
 
+      # By now a patch is already staged, and a release still waits to register
+      # every platform. Missing symbols must not fail either of them.
       - name: Setup Sentry CLI
         if: steps.symbols.outputs.enabled == 'true'
-        uses: mathieu-bour/setup-sentry-cli@v1
+        continue-on-error: ${{ inputs.shorebird != '' }}
+        uses: mathieu-bour/setup-sentry-cli@4cb3adf3ade6f5776a298102a9fb9e29e41bf89d # v1
         with:
           version: latest
           token: ${{ secrets.SENTRY_TOKEN }}
@@ -284,4 +295,22 @@ jobs:
 
       - name: Upload symbols to Sentry
         if: steps.symbols.outputs.enabled == 'true'
+        continue-on-error: ${{ inputs.shorebird != '' }}
         run: sentry-cli debug-files upload -o appflowy -p appflowy frontend/appflowy_flutter/debug_info
+
+      # Shorebird accepts each version once per platform. Register only after
+      # every selected platform has passed its build, checks and uploads.
+      - name: Wait for every selected platform
+        if: inputs.shorebird == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGETS: ${{ inputs.targets }}
+        run: python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird_wait.py"
+
+      - name: Publish the verified Shorebird baseline
+        id: register
+        if: inputs.shorebird == 'release'
+        working-directory: frontend/appflowy_flutter
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+        run: python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird.py" ios

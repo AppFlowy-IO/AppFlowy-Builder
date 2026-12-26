@@ -82,6 +82,10 @@ def configure_archive_signing(options):
             settings["CODE_SIGN_IDENTITY"] = options["signingCertificate"]
             settings["CODE_SIGN_IDENTITY[sdk=iphoneos*]"] = options["signingCertificate"]
             settings["PROVISIONING_PROFILE_SPECIFIER"] = profiles[identifier]
+            # Extensions must match the app. Xcode corrects their fixed numbers
+            # only if it may renumber the app too, which would stop its patches.
+            settings["MARKETING_VERSION"] = os.environ["BUILD_VERSION"]
+            settings["CURRENT_PROJECT_VERSION"] = os.environ["BUILD_NUMBER"]
         if matched != profiles.keys():
             raise ValueError
     except (AttributeError, KeyError, TypeError, ValueError, ExpatError,
@@ -153,6 +157,11 @@ def package_archive(archive, exported_app, signing, destination):
         for field in ("CFBundleIdentifier", "CFBundleShortVersionString", "CFBundleVersion"):
             if not properties[field] == archived[field] == exported[field]:
                 raise ValueError
+        for extension in (*app.rglob("*.appex"), *exported_app.rglob("*.appex")):
+            built = plistlib.loads((extension / "Info.plist").read_bytes())
+            if any(built.get(field) != archived[field] for field in ("CFBundleShortVersionString", "CFBundleVersion")):
+                raise SystemExit("::error::An iOS extension has a different version or build number than the app. Remove "
+                                 "fixed numbers from its Info.plist, so that it takes those of the release.")
         verify_signature(app)
 
         # Include only the product and Xcode's archive metadata. dSYMs, build

@@ -37,6 +37,11 @@ class IOSRelease(unittest.TestCase):
         (self.app / "Info.plist").write_bytes(plistlib.dumps(version))
         (self.app / "Runner").write_bytes(b"archived executable")
         (self.app / "Runner").chmod(0o755)
+        self.extensions = {"Widget": dict(version, CFBundleIdentifier=PROFILES["wpp"]),
+                           "Share": dict(version, CFBundleIdentifier=PROFILES["spp"])}
+        for name, info in self.extensions.items():
+            (self.app / f"PlugIns/{name}.appex").mkdir(parents=True)
+            (self.app / f"PlugIns/{name}.appex/Info.plist").write_bytes(plistlib.dumps(info))
         symbols = self.archive / "dSYMs/Runner.app.dSYM/Contents/Resources/DWARF"
         symbols.mkdir(parents=True)
         (symbols / "Runner").write_bytes(b"private symbols")
@@ -58,12 +63,11 @@ class IOSRelease(unittest.TestCase):
                 objects[key + "-" + config] = {
                     "name": config,
                     "buildSettings": {"PRODUCT_BUNDLE_IDENTIFIER": identifier, "CODE_SIGN_STYLE": "Automatic",
-                                      "CODE_SIGN_IDENTITY": "Apple Development", "CODE_SIGN_ENTITLEMENTS": key},
+                                      "CODE_SIGN_IDENTITY": "Apple Development", "CODE_SIGN_ENTITLEMENTS": key,
+                                      "MARKETING_VERSION": "1.0", "CURRENT_PROJECT_VERSION": "1"},
                 }
         self.project.write_bytes(plistlib.dumps({"rootObject": "project", "objects": objects}))
-        with zipfile.ZipFile(self.root / "fixture.ipa", "w") as ipa:
-            ipa.writestr("Payload/Fixture App.app/Info.plist", plistlib.dumps(version))
-            ipa.writestr("Payload/Fixture App.app/Runner", b"exported executable")
+        self.export(version, self.extensions)
         for key, identifier in PROFILES.items():
             self.profile(key, identifier)
         self.stub("plutil", """
@@ -110,6 +114,13 @@ class IOSRelease(unittest.TestCase):
         self.script = next(step["run"] for step in workflow["jobs"]["build"]["steps"]
                            if step.get("name") == "Build and export signed IPA")
 
+    def export(self, app, extensions):
+        with zipfile.ZipFile(self.root / "fixture.ipa", "w") as ipa:
+            ipa.writestr("Payload/Fixture App.app/Info.plist", plistlib.dumps(app))
+            ipa.writestr("Payload/Fixture App.app/Runner", b"exported executable")
+            for name, info in extensions.items():
+                ipa.writestr(f"Payload/Fixture App.app/PlugIns/{name}.appex/Info.plist", plistlib.dumps(info))
+
     def profile(self, key, identifier, team="TEAM", **extra):
         profile = {"TeamIdentifier": [team], "UUID": f"sensitive-{key}",
                    "Entitlements": {"application-identifier": f"PREFIX.{identifier}"}, **extra}
@@ -138,8 +149,9 @@ class IOSRelease(unittest.TestCase):
             self.assertEqual(self.output.read_bytes(), (self.root / "fixture.ipa").read_bytes())
             with zipfile.ZipFile(self.archive_zip) as bundle:
                 prefix = "Runner.xcarchive/Products/Applications/Fixture App.app/"
-                self.assertCountEqual(bundle.namelist(), [
+                self.assertCountEqual([name for name in bundle.namelist() if not name.endswith("/")], [
                     "Runner.xcarchive/Info.plist", prefix + "Info.plist", prefix + "Runner",
+                    prefix + "PlugIns/Widget.appex/Info.plist", prefix + "PlugIns/Share.appex/Info.plist",
                 ])
                 info = plistlib.loads(bundle.read("Runner.xcarchive/Info.plist"))
                 self.assertNotIn("Distributions", info)
@@ -160,22 +172,30 @@ class IOSRelease(unittest.TestCase):
             self.assertEqual(settings["CODE_SIGN_IDENTITY[sdk=iphoneos*]"], "Apple Distribution")
             self.assertEqual(settings["PROVISIONING_PROFILE_SPECIFIER"], profiles[identifier])
             self.assertEqual(settings["CODE_SIGN_ENTITLEMENTS"], key)
-            self.assertEqual(objects[key + "-Debug"]["buildSettings"]["CODE_SIGN_STYLE"], "Automatic")
+            self.assertEqual(settings["MARKETING_VERSION"], "1.2.3")
+            self.assertEqual(settings["CURRENT_PROJECT_VERSION"], "2")
+            debug = objects[key + "-Debug"]["buildSettings"]
+            self.assertEqual(debug["CODE_SIGN_STYLE"], "Automatic")
+            self.assertEqual((debug["MARKETING_VERSION"], debug["CURRENT_PROJECT_VERSION"]), ("1.0", "1"))
 
     def test_shorebird_uses_manual_profiles_and_keeps_exported_version(self):
         (self.root / "pubspec.lock").write_text("locked")
         (self.root / "pubspec.yaml").write_text("flutter:\n  assets:\n    - assets/\n")
         self.ipa.write_bytes((self.root / "fixture.ipa").read_bytes())
         self.stub("shorebird", """
+            if [[ "$1 $2" == "releases list" ]]; then
+                echo '{"status":"success","data":{"releases":[]}}'
+                exit
+            fi
             [[ "$1 $2" == "release ios" && "$*" == *--no-upload* ]]
-            [[ "$*" == *--pub* && "$*" != *--obfuscate* && "$*" != *--split-debug-info* ]]
+            [[ "$*" == *--pub* && "$*" == *--obfuscate* && "$*" == *--split-debug-info* ]]
             [[ "$*" == *--build-name=1.2.3* && "$*" == *--build-number=2* ]]
             flutter build ipa "$@" > /dev/null
             echo '{"status":"success","data":{"app_id":"aaaa0000-1111-4222-8333-444444444444",
                 "manifests":[{"platform":"ios","release_version":"1.2.3+2",
                               "path":"build/shorebird/release-ios.json"}]}}'
         """)
-        self.build(SHOREBIRD_MODE="release", FLUTTER_VERSION="3.44.9", SHOREBIRD_TOKEN="sensitive",
+        self.build(SHOREBIRD_MODE="release", FLUTTER_VERSION="3.50.4", SHOREBIRD_TOKEN="sensitive",
                    INTERNAL_BUILD="0", SHOREBIRD_APP_ID="aaaa0000-1111-4222-8333-444444444444")
         options = plistlib.loads((self.root / "flutter-options.plist").read_bytes())
         self.assertFalse(options["manageAppVersionAndBuildNumber"])
@@ -210,6 +230,22 @@ class IOSRelease(unittest.TestCase):
         values["CFBundleVersion"] = "3"
         info.write_bytes(plistlib.dumps(values))
         self.build("matching IPA")
+
+    def test_extensions_must_have_the_version_of_the_app(self):
+        app = plistlib.loads((self.app / "Info.plist").read_bytes())
+        for name, original in self.extensions.items():
+            archived = self.app / f"PlugIns/{name}.appex/Info.plist"
+            unnumbered = {key: value for key, value in original.items() if key != "CFBundleVersion"}
+            for wrong in (dict(original, CFBundleShortVersionString="1.0"), dict(original, CFBundleVersion="1"), unnumbered):
+                with self.subTest(name=name, wrong=wrong):
+                    archived.write_bytes(plistlib.dumps(wrong))
+                    self.build("iOS extension")
+                    archived.write_bytes(plistlib.dumps(original))
+                    # Xcode writes the IPA separately, so check that copy too.
+                    self.export(app, {**self.extensions, name: wrong})
+                    self.build("iOS extension")
+                    self.export(app, self.extensions)
+        self.build()
 
     def test_rejects_private_files_and_links_inside_archived_product(self):
         for name in ("Framework.dSYM", "private.p12", "client-defines.json", "Runner.symbols", "UUID.bcsymbolmap"):

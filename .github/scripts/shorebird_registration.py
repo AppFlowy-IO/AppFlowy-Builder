@@ -26,7 +26,10 @@ def collect():
     provided = {platform for platform in PLATFORMS if env.get(platform.upper())}
     if not targets or len(targets) != len(provided) or set(targets) != provided:
         raise ValueError("Incomplete Shorebird registrations")
-    builds = {"android": android, "ios": "1", "macos": version, "windows": "3", "linux": "4"}
+    # Internal and production builds share one App Store Connect app, which
+    # accepts each build number of a version only once.
+    ios = "1" if env["INTERNAL_BUILD"] == "1" else "2"
+    builds = {"android": android, "ios": ios, "macos": version, "windows": "3", "linux": "4"}
     release_ids = {}
     for platform in targets:
         record = json.loads(env[platform.upper()])

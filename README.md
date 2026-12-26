@@ -8,11 +8,15 @@ needs access to the private source repository.
 
 ## Release inputs
 
-The private controller dispatches `release.yml` with a manifest SHA-256.
+The private controller starts all runs from the newest
+[`builder-vN` tag](#builder-tags). It dispatches `release.yml` with a manifest
+SHA-256.
 Only the original, pinned workflow run may claim the manifest or a project.
-Use `BUILDER_TS_CLIENT_ID`, `BUILDER_TS_AUDIENCE` and `BUILDER_BUNDLE_ORIGIN`
-as Actions variables. Scope the federated identity to this repository, the
-reviewed main commit and the release workflow. Connect with `tag:builder`
+Use `BUILDER_TS_CLIENT_ID` and `BUILDER_TS_AUDIENCE` as Actions variables. The
+address of the private delivery service is part of the
+[input action](.github/actions/release-input/action.yml), so that a change needs
+a review. Scope the federated identity to this repository, its `builder-v*`
+tags and the release workflow. Connect with `tag:builder`
 and grant it only HTTPS to the private delivery service. Each runner validates
 the input and disconnects before running Flutter. A failed transfer requires
 a fresh dispatch. Automatic retries and standalone source builds are disabled.
@@ -28,18 +32,42 @@ Android also needs `ANDROID_GOOGLE_SERVICES_JSON_BASE64` and iOS needs
 The job checks the application payload before upload. Compiled libraries
 can still contain strings and linker symbols.
 
+### Builder tags
+
+Every merge to `main` starts
+[Create Builder tag](.github/workflows/builder_tag.yml). Its summary links to the
+changes since the last tag. The run then waits until a reviewer of the
+environment `builder-tag` chooses **Review deployments** and **Approve and
+deploy**. Everyone with write access can start the workflow, but only that
+reviewer can let it create a tag. A newer merge replaces a run that still waits.
+
+The environment admits only the branch `main`. Its secret `BUILDER_TAG_TOKEN` is
+a fine-grained token of an admin, limited to this repository with **Contents**
+read and write. A tag ruleset stops everyone except admins from creating, moving
+or deleting these tags. It lets every token of an admin pass, so never store
+another one as a repository secret. The release guide of the private controller
+has the review steps and the setup commands.
+
 ### Shorebird on mobile and desktop
 
 Standard builds keep the existing Flutter and signing steps. To enable
 Shorebird, register separate apps for production and internal builds and set
 `SHOREBIRD_APP_ID` and `SHOREBIRD_INTERNAL_APP_ID` to their UUIDs in Builder
 Actions variables. Keep those IDs fixed for the lifetime of the releases.
-Store a [Shorebird service account key](https://docs.shorebird.dev/code-push/ci/github/)
-as the repository secret `SHOREBIRD_TOKEN`. Limit it to the apps that this
-builder releases and patches. Before enabling patch management, configure
-the `shorebird-production` GitHub environment with required reviewers,
-deployment limited to `main` and a separate `SHOREBIRD_TOKEN` secret for
-management. GitHub falls back to the repository key if this override is absent.
+
+Two GitHub environments hold the
+[Shorebird service account keys](https://docs.shorebird.dev/code-push/ci/github/).
+Limit both to the tags `builder-v*`. A key works for every app of its Shorebird
+organization, so keep only the apps that this builder releases and patches there.
+
+| Environment | Secret | Used by | Reviewers |
+| --- | --- | --- | --- |
+| `shorebird-release` | `SHOREBIRD_TOKEN` | Release and patch builds | Leave empty |
+| `shorebird-production` | `SHOREBIRD_MANAGE_TOKEN` | Promotion, rollout and rollback | Required |
+
+The federated identity must also accept jobs from the `shorebird-release`
+environment, whose subject names the environment instead of the tag. Keep the
+workflow and tag conditions.
 
 Start builds from the private controller. Its verified manifest selects
 one of three operations for the whole run.
@@ -58,10 +86,21 @@ through native releases. Patch jobs receive only the x64 Linux project.
 Neither patch operation receives signing keys, uploads desktop update metadata
 or creates a GitHub release.
 
-Linux registration waits for the smoke tests and draft uploads on both
-architectures. It uses the tested x64 tarball and a one-day encrypted
-artifact containing the Shorebird manifest and supplement. Keep the same
-service account key until the run finishes.
+Each platform job ends with **Wait for every selected platform**. It registers
+its build with Shorebird only after every selected platform has been built,
+tested and uploaded to the draft release. If one of them fails, the others stop
+without registering. The macOS and Windows jobs start the packaged app first and
+fail if it closes within 30 seconds. For Linux this includes the smoke tests on
+both architectures. Its registration uses the tested x64 tarball and a one-day
+encrypted artifact containing the Shorebird manifest and supplement. Keep the
+same service account key until the run finishes.
+
+Never publish the draft of a Shorebird release by hand. The publish job does it
+once every platform is registered, and an app from an unregistered build can
+never receive a hotfix. If the run fails after a platform has registered, check
+the registrations in Shorebird first. Delete them and the draft to repeat the
+same version if nobody received the files. Otherwise use a new version. Only
+`register-linux`, within a day, and the final publish job can be re-run.
 
 Before publishing the GitHub release, Builder saves the app UUID and each
 platform's Shorebird release ID in the public `shorebird-registration`
@@ -71,23 +110,28 @@ Inspect the publication step if the controller loses contact. Slack
 notifications are optional and have no effect on patch eligibility.
 
 Keep the private controller's Dart-only source checks and frozen native
-inputs in place. The pinned CLI skips native comparisons on
-[Windows](https://github.com/shorebirdtech/shorebird/blob/v1.6.162/packages/shorebird_cli/lib/src/archive_analysis/windows_archive_differ.dart)
-and [Linux](https://github.com/shorebirdtech/shorebird/blob/v1.6.162/packages/shorebird_cli/lib/src/archive_analysis/linux_bundle_differ.dart).
-Ship native, dependency and asset changes in a new release.
+inputs in place. Ship native, dependency and asset changes in a new release.
 
 Keep each release's app configuration, Flutter SDK and build number fixed.
-On Flutter 3.44.9, Shorebird builds disable Dart obfuscation and use strict
-patch verification. Keep Shorebird Crash Reporting disabled for both apps
-on this iOS SDK. The CLI can otherwise inject split debug info and cause a
-launch crash. Mobile patch builds verify the resolved package paths after
-preflight and reuse them for staging with `--no-pub`.
-Standard mobile builds retain obfuscation. Shorebird
-macOS builds use Flutter 3.47.9 and `pubspec.shorebird-macos.lock`. In this
-temporary project only, keep RxDart at 0.27.7 for the pinned cache manager
-when resolving the Dart 3.13 compatible PDF engine. The
-signed main app needs `com.apple.security.cs.allow-unsigned-executable-memory`
-for Intel patches. Nested code retains its original entitlements. Review the
+Shorebird builds use strict patch verification. iOS, macOS, Windows and Linux
+x64 use the `flavors.shorebird` version from the project's `.fvmrc`, 3.50.4 or
+newer, with `pubspec.shorebird.lock`. Android uses the project's ordinary
+`flutter` version and lockfile. Android builds before 3.50.4 omit Dart
+obfuscation, because Shorebird cannot patch obfuscated builds of older versions
+reliably. Standard builds retain it. Patch builds check that the preflight
+resolved the packages of the release and reuse them for staging with `--no-pub`.
+Shorebird builds of iOS and macOS also pin Xcode, so that a later patch can use
+the same one. The summary of a release records the Flutter revision. Every iOS
+and macOS summary records the Xcode version.
+
+On iOS and macOS a patch reports how much of the app still runs the released
+machine code. Builder refuses less than 90%. The Actions variable
+`SHOREBIRD_MIN_LINK_PERCENTAGE` changes that limit for every patch. It takes a
+whole number from 20 to 100. Delete it after the fix that needed it.
+
+The signed macOS main app needs
+`com.apple.security.cs.allow-unsigned-executable-memory` for Intel patches.
+Nested code retains its original entitlements. Review the
 [Shorebird release notes](https://github.com/shorebirdtech/shorebird/blob/v1.6.162/RELEASE_NOTES.md)
 before upgrading the CLI pin across the build and management workflows.
 
@@ -95,8 +139,8 @@ After device testing, use Premium's **Shorebird** action on protected `main`.
 Copy the selected platform's `registration` (app UUID/release ID), exact
 release version and patch number from its successful Builder staging summary.
 Each platform uses a distinct Shorebird version so it can pin its own
-Flutter revision. Premium sends its reviewed Builder commit as `expected_sha`.
-The [management workflow](.github/workflows/shorebird_manage.yml) checks the
+Flutter revision. Premium sends the commit of the tag as `expected_sha`. The
+[management workflow](.github/workflows/shorebird_manage.yml) checks the
 commit before checkout and verifies the registered release before the change
 and again before reporting success. Keep these identifiers for rollback even
 after the native release artifacts expire.
@@ -104,7 +148,7 @@ after the native release artifacts expire.
 | Platform | Shorebird release version |
 | --- | --- |
 | Android ARM64 | `X.Y.Z+<original Android version code>` |
-| iOS | `X.Y.Z+1` |
+| iOS | `X.Y.Z+2`, or `X.Y.Z+1` for internal builds |
 | macOS universal | `X.Y.Z+X.Y.Z` (Sparkle's increasing bundle version) |
 | Windows x64 | `X.Y.Z+3` |
 | Linux x64 | `X.Y.Z+4` |
@@ -114,7 +158,9 @@ Use `promote` to move a staging patch to stable or `rollout` to increase its
 coverage. Supply a percentage from 0.01 to 100 for either operation.
 Use `rollback` with an empty percentage to withdraw the selected patch.
 Internal builds (`internal_build=1`) use staging and only support rollback
-here. If a change is unconfirmed, inspect the patch and any
+here. A rollback never waits for another run, and its summary names the patch
+that devices get next. Builder refuses to promote a patch older than the one on
+stable. If a change is unconfirmed, inspect the patch and any
 [track approvals](https://docs.shorebird.dev/code-push/guides/staging-patches/)
 in Shorebird before retrying.
 
@@ -138,6 +184,12 @@ Download `AppFlowy-<version>.xcarchive.zip` from the Builder release and
 open the extracted `Runner.xcarchive` in Xcode Organizer. The ZIP contains
 the archive metadata and signed app, including its extensions. Debug symbols
 and signing logs stay out of the release. The Actions artifact remains the IPA.
+
+Internal builds use build number 1 and production builds use 2, so both can be
+uploaded for one version. Upload the internal build first. In Organizer choose
+**Custom** and turn off **Manage version and build number**, or upload the IPA
+with Transporter. Check the number in App Store Connect afterwards. A changed
+build number would disconnect the app from its Shorebird release.
 
 For instructions on creating these secrets, refer to [GitHub's guide on deploying Xcode applications](https://docs.github.com/en/actions/deployment/deploying-xcode-applications/installing-an-apple-certificate-on-macos-runners-for-xcode-development).
 
