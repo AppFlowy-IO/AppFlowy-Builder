@@ -36,6 +36,9 @@ class WindowsLauncher(unittest.TestCase):
         self.launcher.write_text(LAUNCHER)
         (self.root / "pubspec.yaml").write_text("name: fixture\nflutter:\n\n  assets:\n    - assets/\n")
         (self.root / "pubspec.lock").write_text("locked")
+        packages = self.root / ".dart_tool/package_config.json"
+        packages.parent.mkdir()
+        packages.write_text(json.dumps(dict(configVersion=2, packages=[dict(name="fixture", rootUri="../")])))
         self.reply, self.received = self.root / "reply.json", self.root / "received"
         # A drive letter and spaces, like the paths on GitHub's runners.
         self.defines = str(self.root / "client-defines.json")
