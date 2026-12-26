@@ -8,9 +8,9 @@ needs access to the private source repository.
 
 ## Release inputs
 
-The private controller starts all runs from the newest `builder-vN` tag, which
-an admin creates on a reviewed commit of `main`. It dispatches `release.yml`
-with a manifest SHA-256.
+The private controller starts all runs from the newest
+[`builder-vN` tag](#builder-tags). It dispatches `release.yml` with a manifest
+SHA-256.
 Only the original, pinned workflow run may claim the manifest or a project.
 Use `BUILDER_TS_CLIENT_ID` and `BUILDER_TS_AUDIENCE` as Actions variables. The
 address of the private delivery service is part of the
@@ -31,6 +31,22 @@ Android also needs `ANDROID_GOOGLE_SERVICES_JSON_BASE64` and iOS needs
 `IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64`. Keep signing material separate.
 The job checks the application payload before upload. Compiled libraries
 can still contain strings and linker symbols.
+
+### Builder tags
+
+Every merge to `main` starts
+[Create Builder tag](.github/workflows/builder_tag.yml). Its summary links to the
+changes since the last tag. The run then waits until a reviewer of the
+environment `builder-tag` chooses **Review deployments** and **Approve and
+deploy**. Everyone with write access can start the workflow, but only that
+reviewer can let it create a tag. A newer merge replaces a run that still waits.
+
+The environment admits only the branch `main`. Its secret `BUILDER_TAG_TOKEN` is
+a fine-grained token of an admin, limited to this repository with **Contents**
+read and write. A tag ruleset stops everyone except admins from creating, moving
+or deleting these tags. It lets every token of an admin pass, so never store
+another one as a repository secret. The release guide of the private controller
+has the review steps and the setup commands.
 
 ### Shorebird on mobile and desktop
 

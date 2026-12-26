@@ -55,7 +55,7 @@ permissions:
   contents: read
 
 env:
-  GH_TOKEN: ${{ secrets.BUILDER_GITHUB_TOKEN }}
+  GH_TOKEN: ${{ github.token }}
 
 jobs:
   resolve:

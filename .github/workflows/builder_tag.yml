@@ -1,0 +1,81 @@
+name: Create Builder tag
+
+# Premium starts every Builder run from the newest builder-vN tag. This workflow
+# offers the next one after each merge. Everyone with write access can start it,
+# but it creates the tag only after an admin has approved the second job.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer commit replaces one that still waits for its approval.
+  group: builder-tag-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Compare with the last tag
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.next.outputs.tag }}
+    steps:
+      - name: Show what the next tag would put into use
+        id: next
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          page=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/builder-v" --jq '.[].ref')
+          # Premium follows the same rule: the highest number wins, and other names don't count.
+          last=$(sed -nE 's#^refs/tags/builder-v([1-9][0-9]*)$#\1#p' <<< "$tags" | sort -n | tail -n 1)
+          changes="[the code]($page/tree/$GITHUB_SHA)"
+          if [[ -n $last ]]; then
+            # Somebody could create a branch builder-vN, and GitHub prefers it to a tag of the same short name.
+            last_tag=refs/tags/builder-v$last
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$last_tag...$GITHUB_SHA?per_page=1" --jq .status)
+            if [[ $status != ahead ]]; then
+              echo "::error::Only a commit after builder-v$last can get the next tag. This one is $status."
+              exit 1
+            fi
+            changes="[the changes since builder-v$last]($page/compare/$last_tag...$GITHUB_SHA)"
+          fi
+          tag=builder-v$((last + 1))
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ### $tag for commit ${GITHUB_SHA:0:10}
+
+          Check $changes. To put this commit into use, choose **Review deployments** and approve \`builder-tag\`.
+          Every new Premium run then starts from $tag. Without the approval nothing changes.
+          EOF
+
+  create:
+    name: Create the tag
+    needs: compare
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # This environment admits only main and waits for its reviewer. It holds the token
+    # of an admin, because the rule for these tags refuses everybody else.
+    environment: builder-tag
+    permissions: {}
+    steps:
+      - name: Tag the approved commit
+        env:
+          GH_TOKEN: ${{ secrets.BUILDER_TAG_TOKEN }}
+          TAG: ${{ needs.compare.outputs.tag }}
+        run: |
+          if [[ -z $GH_TOKEN ]]; then
+            echo "::error::The environment builder-tag has no BUILDER_TAG_TOKEN. See Builder tags in the README."
+            exit 1
+          fi
+          # GitHub refuses a tag that exists, so an approval never moves one.
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" --silent; then
+            echo "::error::GitHub refused to create $TAG. The log shows its reason. Renew BUILDER_TAG_TOKEN if it has expired."
+            exit 1
+          fi
+          echo "Created $TAG. Premium uses the highest number." >> "$GITHUB_STEP_SUMMARY"
