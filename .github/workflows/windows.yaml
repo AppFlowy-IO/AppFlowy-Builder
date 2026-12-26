@@ -95,7 +95,6 @@ jobs:
         with:
           ts_client_id: ${{ vars.BUILDER_TS_CLIENT_ID }}
           ts_audience: ${{ vars.BUILDER_TS_AUDIENCE }}
-          bundle_origin: ${{ vars.BUILDER_BUNDLE_ORIGIN }}
           target: windows-x86_64
           bundle: ${{ inputs.bundle }}
           version: ${{ inputs.build_name }}

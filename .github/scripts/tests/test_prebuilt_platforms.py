@@ -47,14 +47,14 @@ class PlatformWorkflows(unittest.TestCase):
         steps = {s["id"]: s for s in action["runs"]["steps"] if "id" in s}
         self.assertEqual(steps["connect"]["with"]["oauth-client-id"], "${{ inputs.ts_client_id }}")
         self.assertEqual(steps["connect"]["with"]["audience"], "${{ inputs.ts_audience }}")
-        self.assertEqual(steps["claim"]["env"]["BUILDER_BUNDLE_ORIGIN"], "${{ inputs.bundle_origin }}")
+        self.assertRegex(steps["claim"]["env"]["BUILDER_BUNDLE_ORIGIN"], r"\Ahttps://[a-z0-9-]+\.[a-z0-9-]+\.ts\.net\Z")
 
         prepare = yaml.safe_load((GITHUB / "workflows/release.yml").read_text())["jobs"]["prepare"]
         callers = {"manifest": prepare["steps"][1], **{p: platform_steps(p)[1] for p in PLATFORMS}}
         for name, step in callers.items():
             with self.subTest(caller=name):
                 self.assertEqual(step["uses"], "./.github/actions/release-input")
-                for field in ("ts_client_id", "ts_audience", "bundle_origin"):
+                for field in ("ts_client_id", "ts_audience"):
                     self.assertTrue(action["inputs"][field]["required"])
                     self.assertEqual(step["with"][field], "${{ vars.BUILDER_" + field.upper() + " }}")
 
@@ -424,7 +424,7 @@ class PublishRelease(unittest.TestCase):
         publish = self.steps["Publish after all selected jobs succeed"]
         for step in (create, publish):
             self.assertRegex(step["env"]["SHOREBIRD"], r"^\$\{\{ (needs\.prepare|steps\.plan)\.outputs\.shorebird \}\}$")
-        ordinary = "Release 1.2.3 built from abc."
+        ordinary = "Release 1.2.3 built from abc with Builder def."
         for mode in ("", "release"):
             calls = []
             for step in (create, publish):
@@ -437,6 +437,8 @@ class PublishRelease(unittest.TestCase):
                                GITHUB_SHA="def", GITHUB_OUTPUT=str(root / "output"))
                     subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, env=env, check=True)
                     calls.append((root / "calls").read_text().split("\0")[:-1])
+            # A release from an older tag would fail after hours of builds.
+            self.assertNotIn("target_commitish", str(calls))
             (body,), arguments = [part for part in calls[0] if part.startswith("body=")], calls[1]
             self.assertEqual(arguments[:6], ["release", "edit", "tag", "--repo", "o/r", "--draft=false"])
             with self.subTest(mode=mode):

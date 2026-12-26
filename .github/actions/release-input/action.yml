@@ -7,9 +7,6 @@ inputs:
   ts_audience:
     required: true
     description: Tailscale OIDC audience
-  bundle_origin:
-    required: true
-    description: HTTPS origin of the private release service
   target:
     required: true
     description: manifest or one release platform
@@ -81,7 +78,9 @@ runs:
       shell: bash
       id: claim
       env:
-        BUILDER_BUNDLE_ORIGIN: ${{ inputs.bundle_origin }}
+        # Part of the reviewed code. An Actions variable could change without a
+        # review.
+        BUILDER_BUNDLE_ORIGIN: https://desktop-bundle.tail826a6a.ts.net
         RELEASE_TARGET: ${{ inputs.target }}
         BUNDLE_ID: ${{ inputs.bundle }}
         RELEASE_VERSION: ${{ inputs.version }}

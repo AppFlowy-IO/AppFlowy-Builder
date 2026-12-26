@@ -59,34 +59,26 @@ jobs:
   manage:
     if: >-
       github.repository == 'AppFlowy-IO/AppFlowy-Builder' &&
-      github.ref == 'refs/heads/main' && github.run_attempt == 1
+      startsWith(github.ref, 'refs/tags/builder-v') && github.run_attempt == 1
     environment: shorebird-production
     runs-on: ubuntu-latest
     # Longer than all limits in the script together. Stopping it between a
     # change and its confirmation would leave the result unclear.
     timeout-minutes: 60
     steps:
-      # A dispatch resolves main again after Premium checks its reviewed commit.
+      # Stop if the tag no longer names the commit that Premium looked up.
       - name: Verify the reviewed Builder commit
         shell: bash
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ || "$EXPECTED_SHA" != "$GITHUB_SHA" ]]; then
-            echo "::error::Builder main differs from the reviewed commit. Verify the Builder revision before dispatching again."
+            echo "::error::$GITHUB_REF_NAME differs from the reviewed commit. Verify the Builder revision before dispatching again."
             exit 1
           fi
-      # Premium accepts a newer main for a rollback if these scripts are the
-      # reviewed ones. Leave out everything else that Python or the CLI would
-      # load, such as a json.py or a shorebird.yaml.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /.github/scripts/release_input.py
-            /.github/scripts/shorebird.py
-            /.github/scripts/shorebird_manage.py
       - uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867 # v1.5.0
         with:
           shorebird-version: '1.6.162'

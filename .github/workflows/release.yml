@@ -16,9 +16,10 @@ permissions:
 jobs:
   prepare:
     name: Prepare release
+    # Remove main as soon as Premium starts all of its releases from a tag.
     if: >-
-      github.repository == 'AppFlowy-IO/AppFlowy-Builder' &&
-      github.ref == 'refs/heads/main' && github.run_attempt == 1
+      github.repository == 'AppFlowy-IO/AppFlowy-Builder' && github.run_attempt == 1 &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/builder-v'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -49,7 +50,6 @@ jobs:
         with:
           ts_client_id: ${{ vars.BUILDER_TS_CLIENT_ID }}
           ts_audience: ${{ vars.BUILDER_TS_AUDIENCE }}
-          bundle_origin: ${{ vars.BUILDER_BUNDLE_ORIGIN }}
           target: manifest
           bundle: ${{ inputs.manifest }}
 
@@ -73,15 +73,16 @@ jobs:
           SHOREBIRD: ${{ steps.plan.outputs.shorebird }}
         run: |
           set -euo pipefail
-          notes="Release $VERSION built from $SOURCE."
+          notes="Release $VERSION built from $SOURCE with Builder $GITHUB_SHA."
           if [[ "$SHOREBIRD" == release ]]; then
             # A failed run leaves a draft that looks complete for the other platforms.
             notes="**Do not publish this draft by hand.** Run $GITHUB_RUN_ID publishes it after all its platforms are registered with Shorebird. Apps from a build that was never registered cannot receive hotfixes."
           fi
           tag="$VERSION-${SOURCE:0:10}-$(TZ=Asia/Singapore date +%y%m%d-%H%M)-$GITHUB_RUN_ID"
+          # Do not name a target commit. GitHub refuses it to this token once the
+          # workflow files on main differ from those of this commit.
           url=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$tag" \
-            -f name="$tag" -f target_commitish="$GITHUB_SHA" -F draft=true \
-            -f body="$notes" --jq .upload_url)
+            -f name="$tag" -F draft=true -f body="$notes" --jq .upload_url)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "upload_url=$url" >> "$GITHUB_OUTPUT"
           if [[ -f desktop-update.json ]]; then
@@ -354,7 +355,7 @@ jobs:
         run: |
           notes=()
           # Replace the warning in a Shorebird draft.
-          [[ "$SHOREBIRD" != release ]] || notes=(--notes "Release $VERSION built from $SOURCE.")
+          [[ "$SHOREBIRD" != release ]] || notes=(--notes "Release $VERSION built from $SOURCE with Builder $GITHUB_SHA.")
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false "${notes[@]}"
       - uses: 8398a7/action-slack@v3
         continue-on-error: true

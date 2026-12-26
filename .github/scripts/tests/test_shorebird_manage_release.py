@@ -223,7 +223,8 @@ class ManagePatchTests(unittest.TestCase):
                          ["android", "ios", "macos", "windows", "linux"])
         job = flow["jobs"]["manage"]
         self.assertEqual(job["environment"], "shorebird-production")
-        self.assertIn("github.ref == 'refs/heads/main'", job["if"])
+        self.assertIn("startsWith(github.ref, 'refs/tags/builder-v')", job["if"])
+        self.assertNotIn("main", job["if"])
         self.assertIn("github.run_attempt == 1", job["if"])
         # The JSON that the script reads was checked against this CLI version.
         setup, = (step for step in job["steps"] if step.get("uses", "").startswith("shorebirdtech/setup-shorebird@"))
@@ -275,42 +276,7 @@ class ManagePatchTests(unittest.TestCase):
         rollback = [call.kwargs["timeout"] for call in self.cli.call_args_list]
         self.assertLess(max(sum(promotion), sum(rollback)), limit * 60)
 
-    def test_only_the_reviewed_scripts_are_checked_out(self):
-        steps = yaml.safe_load((WORKFLOWS / "shorebird_manage.yml").read_text())["jobs"]["manage"]["steps"]
-        checkout, = (step["with"] for step in steps if step.get("uses", "").startswith("actions/checkout@"))
-        self.assertIs(checkout["sparse-checkout-cone-mode"], False)
-        patterns = checkout["sparse-checkout"].split()
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        source, copy = Path(tmp.name) / "source", Path(tmp.name) / "copy"
-        for name in patterns:
-            (source / name[1:]).parent.mkdir(parents=True, exist_ok=True)
-            (source / name[1:]).write_bytes((SCRIPTS.parents[1] / name[1:]).read_bytes())
-        # Python and the CLI would load these instead of what Premium reviewed.
-        for name in ("shorebird.yaml", ".github/scripts/json.py", ".github/scripts/shorebird/__init__.py",
-                     ".github/scripts/release_input.abi3.so", "other/.github/scripts/shorebird.py"):
-            (source / name).parent.mkdir(parents=True, exist_ok=True)
-            (source / name).write_text("raise SystemExit('planted')")
-        env = dict(PATH=os.environ["PATH"], GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
-
-        def git(*args):
-            subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *args],
-                           env=env, check=True, capture_output=True)
-
-        git("init", str(source))
-        git("-C", str(source), "add", "--all")
-        git("-C", str(source), "commit", "--message=test")
-        git("clone", "--no-checkout", str(source), str(copy))
-        git("-C", str(copy), "sparse-checkout", "set", "--no-cone", *patterns)
-        git("-C", str(copy), "checkout")
-        files = {"/" + path.relative_to(copy).as_posix() for path in copy.rglob("*") if path.is_file()}
-        self.assertEqual({name for name in files if not name.startswith("/.git/")}, set(patterns))
-        # The script stops at the missing key, so it needs no other file.
-        result = subprocess.run([sys.executable, *steps[-1]["run"].split()[1:]], cwd=copy, env=env,
-                                capture_output=True, text=True)
-        self.assertIn("SHOREBIRD_MANAGE_TOKEN", result.stderr)
-
-    def test_dispatch_must_fail_before_checkout_if_main_moved(self):
+    def test_dispatch_must_fail_before_checkout_if_the_tag_moved(self):
         job = yaml.safe_load((WORKFLOWS / "shorebird_manage.yml").read_text())["jobs"]["manage"]
         guard = job["steps"][0]
         self.assertNotIn("expected_sha", job["if"])

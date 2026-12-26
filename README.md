@@ -8,11 +8,15 @@ needs access to the private source repository.
 
 ## Release inputs
 
-The private controller dispatches `release.yml` with a manifest SHA-256.
+The private controller starts all runs from the newest `builder-vN` tag, which
+an admin creates on a reviewed commit of `main`. It dispatches `release.yml`
+with a manifest SHA-256.
 Only the original, pinned workflow run may claim the manifest or a project.
-Use `BUILDER_TS_CLIENT_ID`, `BUILDER_TS_AUDIENCE` and `BUILDER_BUNDLE_ORIGIN`
-as Actions variables. Scope the federated identity to this repository, its
-`main` branch and the release workflow. Connect with `tag:builder`
+Use `BUILDER_TS_CLIENT_ID` and `BUILDER_TS_AUDIENCE` as Actions variables. The
+address of the private delivery service is part of the
+[input action](.github/actions/release-input/action.yml), so that a change needs
+a review. Scope the federated identity to this repository, its `builder-v*`
+tags and the release workflow. Connect with `tag:builder`
 and grant it only HTTPS to the private delivery service. Each runner validates
 the input and disconnects before running Flutter. A failed transfer requires
 a fresh dispatch. Automatic retries and standalone source builds are disabled.
@@ -37,7 +41,7 @@ Actions variables. Keep those IDs fixed for the lifetime of the releases.
 
 Two GitHub environments hold the
 [Shorebird service account keys](https://docs.shorebird.dev/code-push/ci/github/).
-Limit both to the `main` branch. A key works for every app of its Shorebird
+Limit both to the tags `builder-v*`. A key works for every app of its Shorebird
 organization, so keep only the apps that this builder releases and patches there.
 
 | Environment | Secret | Used by | Reviewers |
@@ -46,8 +50,8 @@ organization, so keep only the apps that this builder releases and patches there
 | `shorebird-production` | `SHOREBIRD_MANAGE_TOKEN` | Promotion, rollout and rollback | Required |
 
 The federated identity must also accept jobs from the `shorebird-release`
-environment, whose subject names the environment instead of the branch. Keep the
-workflow and branch conditions.
+environment, whose subject names the environment instead of the tag. Keep the
+workflow and tag conditions.
 
 Start builds from the private controller. Its verified manifest selects
 one of three operations for the whole run.
@@ -119,9 +123,7 @@ After device testing, use Premium's **Shorebird** action on protected `main`.
 Copy the selected platform's `registration` (app UUID/release ID), exact
 release version and patch number from its successful Builder staging summary.
 Each platform uses a distinct Shorebird version so it can pin its own
-Flutter revision. Premium sends the Builder commit it expects as `expected_sha`.
-That is the reviewed commit, or for a rollback a newer `main` commit whose
-rollback files are unchanged. The
+Flutter revision. Premium sends the commit of the tag as `expected_sha`. The
 [management workflow](.github/workflows/shorebird_manage.yml) checks the
 commit before checkout and verifies the registered release before the change
 and again before reporting success. Keep these identifiers for rollback even
