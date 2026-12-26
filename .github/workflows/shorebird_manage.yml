@@ -47,7 +47,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: shorebird-manage-${{ inputs.internal_build }}-${{ inputs.platform }}-${{ inputs.release_version }}
+  # Promotions and rollouts of one patch follow each other. A rollback never
+  # waits, not even for a promotion that still needs approval. The promotion
+  # is refused later, because the patch is withdrawn by then.
+  group: >-
+    shorebird-manage-${{ inputs.operation == 'rollback' && github.run_id || format('{0}-{1}-{2}-{3}',
+    inputs.internal_build, inputs.platform, inputs.release_version, inputs.patch_number) }}
   cancel-in-progress: false
 
 jobs:
@@ -57,7 +62,9 @@ jobs:
       github.ref == 'refs/heads/main' && github.run_attempt == 1
     environment: shorebird-production
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Longer than all limits in the script together. Stopping it between a
+    # change and its confirmation would leave the result unclear.
+    timeout-minutes: 60
     steps:
       # A dispatch resolves main again after Premium checks its reviewed commit.
       - name: Verify the reviewed Builder commit
@@ -69,16 +76,24 @@ jobs:
             echo "::error::Builder main differs from the reviewed commit. Verify the Builder revision before dispatching again."
             exit 1
           fi
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      # Premium accepts a newer main for a rollback if these scripts are the
+      # reviewed ones. Leave out everything else that Python or the CLI would
+      # load, such as a json.py or a shorebird.yaml.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/release_input.py
+            /.github/scripts/shorebird.py
+            /.github/scripts/shorebird_manage.py
+      - uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867 # v1.5.0
         with:
           shorebird-version: '1.6.162'
           cache: false
       - name: Verify and update one platform patch
         env:
-          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_MANAGE_TOKEN }}
           SHOREBIRD_APP_ID: ${{ vars.SHOREBIRD_APP_ID }}
           SHOREBIRD_INTERNAL_APP_ID: ${{ vars.SHOREBIRD_INTERNAL_APP_ID }}
           INTERNAL_BUILD: ${{ inputs.internal_build }}

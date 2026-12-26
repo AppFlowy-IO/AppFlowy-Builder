@@ -24,8 +24,8 @@ def handoff(tarball):
     # Use a separate key for this exact build and run. The draft upload
     # and the smoke jobs all consume this same immutable tarball artifact.
     token = os.environ["SHOREBIRD_TOKEN"]
-    if not token or os.environ["GITHUB_RUN_ATTEMPT"] != "1":
-        raise ValueError("Linux registration requires the first release attempt")
+    if not token:
+        raise ValueError("Linux registration requires the Shorebird key")
     identity = [os.environ[key] for key in ("GITHUB_REPOSITORY", "GITHUB_RUN_ID", "RELEASE_BUNDLE",
                                             "INTERNAL_BUILD", "BUILD_VERSION", "BUILD_NUMBER")]
     info = b"shorebird-linux-registration-v1:" + json.dumps(identity).encode()

@@ -27,12 +27,18 @@ BUNDLE = Path("build/linux/x64/release/bundle")
 class LinuxRegistration(unittest.TestCase):
     def test_register_only_after_both_architectures_pass_and_packages_reach_draft(self):
         self.assertNotIn("Publish the verified Shorebird baseline", BUILD)
-        self.assertEqual(REGISTER["if"], "inputs.shorebird == 'release' && github.run_attempt == 1")
+        self.assertEqual(REGISTER["if"], "inputs.shorebird == 'release'")
         self.assertCountEqual(REGISTER["needs"], ["build", "archive-smoke-test", "deb-install-test", "publish-linux"])
         for job in ("archive-smoke-test", "deb-install-test"):
             self.assertCountEqual(JOBS[job]["strategy"]["matrix"]["arch"], ["x86_64", "arm64"])
         self.assertIn("x86_64", REGISTER["env"]["RELEASE_BUNDLE"])
         self.assertEqual(REGISTER["steps"][-1]["id"], "register")
+        # Restore selects the release's own SDK. Waiting needs this run's jobs.
+        self.assertEqual([step["name"] for step in REGISTER["steps"][-4:]], [
+            RESTORE["name"], "Install Shorebird and its pinned Flutter SDK",
+            "Wait for every selected platform", "Publish the verified Shorebird baseline"])
+        self.assertEqual(REGISTER["permissions"], {"contents": "read", "actions": "read"})
+        self.assertEqual(JOBS["build"]["permissions"], {"contents": "read", "id-token": "write"})
         self.assertEqual(REGISTER["outputs"]["registration"], "${{ steps.register.outputs.registration }}")
         self.assertEqual(WORKFLOW[True]["workflow_call"]["outputs"]["registration"]["value"],
                          "${{ jobs.register-linux.outputs.registration }}")
@@ -94,8 +100,8 @@ class LinuxRegistration(unittest.TestCase):
 
     def test_reject_changed_run_audience_package_or_ciphertext_before_extraction(self):
         self.execute(SEAL)
-        for key, wrong in (("GITHUB_RUN_ID", "999"), ("GITHUB_RUN_ATTEMPT", "2"), ("INTERNAL_BUILD", "0"),
-                           ("RELEASE_BUNDLE", "other"), ("SHOREBIRD_TOKEN", "")):
+        for key, wrong in (("GITHUB_RUN_ID", "999"), ("INTERNAL_BUILD", "0"), ("RELEASE_BUNDLE", "other"),
+                           ("SHOREBIRD_TOKEN", "other"), ("SHOREBIRD_TOKEN", "")):
             with self.subTest(key=key):
                 self.execute(RESTORE, fail=True, **{key: wrong})
         with self.tarball.open("ab") as file:
@@ -105,6 +111,16 @@ class LinuxRegistration(unittest.TestCase):
         self.sealed.write_bytes(self.sealed.read_bytes()[1:])
         self.execute(RESTORE, fail=True)
         self.assertFalse(self.out.exists())
+
+    def test_nothing_is_sealed_without_the_key(self):
+        # Anyone can download the sealed artifact and look up every other input.
+        self.execute(SEAL, fail=True, SHOREBIRD_TOKEN="")
+        self.assertFalse(self.sealed.exists())
+
+    def test_a_failed_registration_can_be_repeated(self):
+        self.execute(SEAL)
+        self.execute(RESTORE, GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual((self.out / MANIFEST).read_bytes(), (self.app / MANIFEST).read_bytes())
 
     def test_refuse_links_and_unrecognized_symbol_inputs(self):
         link = self.app / SUPPLEMENT / "other"

@@ -254,7 +254,9 @@ def assert_candidate(case, host, args):
         script = '(Get-Item -LiteralPath $env:E2E_INSTALLED_EXE).VersionInfo.ProductVersion'
         version = run("powershell", "-NoProfile", "-Command", script, capture_output=True,
                       text=True, env={**os.environ, "E2E_INSTALLED_EXE": str(host)}).stdout.strip()
-        if version.removesuffix(".0") != args.version and version != args.version:
+        # A Shorebird release has Windows build number 3, and Flutter writes it
+        # into the executable as X.Y.Z+3.
+        if version not in (args.version, args.version + ".0", args.version + "+3"):
             raise AssertionError(f"Installed Windows version {version!r} differs from {args.version}")
     # Sparkle relaunches the app. AppFlowy's Windows Inno script has no [Run]
     # entry, so the controller explicitly launches the installed Windows app.

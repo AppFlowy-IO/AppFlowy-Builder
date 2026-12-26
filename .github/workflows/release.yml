@@ -34,6 +34,10 @@ jobs:
       linux: ${{ steps.plan.outputs.linux }}
       windows: ${{ steps.plan.outputs.windows }}
       macos: ${{ steps.plan.outputs.macos }}
+      targets: >-
+        ${{ steps.plan.outputs.android && 'android' || '' }} ${{ steps.plan.outputs.ios && 'ios' || '' }}
+        ${{ steps.plan.outputs.macos && 'macos' || '' }} ${{ steps.plan.outputs.windows && 'windows' || '' }}
+        ${{ steps.plan.outputs.linux && 'linux' || '' }}
       upload_url: ${{ steps.release.outputs.upload_url }}
       tag: ${{ steps.release.outputs.tag }}
     steps:
@@ -66,12 +70,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.plan.outputs.version }}
           SOURCE: ${{ steps.plan.outputs.source }}
+          SHOREBIRD: ${{ steps.plan.outputs.shorebird }}
         run: |
           set -euo pipefail
+          notes="Release $VERSION built from $SOURCE."
+          if [[ "$SHOREBIRD" == release ]]; then
+            # A failed run leaves a draft that looks complete for the other platforms.
+            notes="**Do not publish this draft by hand.** Run $GITHUB_RUN_ID publishes it after all its platforms are registered with Shorebird. Apps from a build that was never registered cannot receive hotfixes."
+          fi
           tag="$VERSION-${SOURCE:0:10}-$(TZ=Asia/Singapore date +%y%m%d-%H%M)-$GITHUB_RUN_ID"
           url=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$tag" \
             -f name="$tag" -f target_commitish="$GITHUB_SHA" -F draft=true \
-            -f body="Release $VERSION built from $SOURCE." --jq .upload_url)
+            -f body="$notes" --jq .upload_url)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "upload_url=$url" >> "$GITHUB_OUTPUT"
           if [[ -f desktop-update.json ]]; then
@@ -85,10 +95,13 @@ jobs:
     permissions: &package-permissions
       contents: write
       id-token: write
+      # A Shorebird release reads this run's jobs to register only when all pass.
+      actions: read
     uses: ./.github/workflows/android.yaml
     with: &android-inputs
       bundle: ${{ needs.prepare.outputs.android }}
       shorebird: ${{ needs.prepare.outputs.shorebird }}
+      targets: ${{ needs.prepare.outputs.targets }}
       registration: ${{ needs.prepare.outputs.registration }}
       build_name: ${{ needs.prepare.outputs.version }}
       build_number: ${{ needs.prepare.outputs.build_number }}
@@ -96,7 +109,7 @@ jobs:
       internal_build: ${{ needs.prepare.outputs.internal_build }}
       upload_url: ${{ needs.prepare.outputs.upload_url }}
     secrets:
-      SHOREBIRD_TOKEN: ${{ needs.prepare.outputs.shorebird == 'release' && secrets.SHOREBIRD_TOKEN || '' }}
+      SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
       FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
       BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
       ANDROID_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
@@ -115,14 +128,16 @@ jobs:
     with: &ios-inputs
       bundle: ${{ needs.prepare.outputs.ios }}
       shorebird: ${{ needs.prepare.outputs.shorebird }}
+      targets: ${{ needs.prepare.outputs.targets }}
       registration: ${{ needs.prepare.outputs.registration }}
       build_name: ${{ needs.prepare.outputs.version }}
-      # Both embedded iOS extension targets still set CURRENT_PROJECT_VERSION to 1.
-      build_number: '1'
+      # App Store Connect accepts each build number of a version only once, and
+      # internal and production builds share one app there.
+      build_number: ${{ needs.prepare.outputs.internal_build == '1' && '1' || '2' }}
       internal_build: ${{ needs.prepare.outputs.internal_build }}
       upload_url: ${{ needs.prepare.outputs.upload_url }}
     secrets:
-      SHOREBIRD_TOKEN: ${{ needs.prepare.outputs.shorebird == 'release' && secrets.SHOREBIRD_TOKEN || '' }}
+      SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
       FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
       BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
       IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64: ${{ secrets.IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64 }}
@@ -146,6 +161,8 @@ jobs:
     permissions: &patch-permissions
       contents: read
       id-token: write
+      # GitHub checks this for every job of the called workflow, even a skipped one.
+      actions: read
     uses: ./.github/workflows/android.yaml
     with: *android-inputs
     secrets:
@@ -182,6 +199,7 @@ jobs:
     with: &macos-inputs
       bundle: ${{ needs.prepare.outputs.macos }}
       shorebird: ${{ needs.prepare.outputs.shorebird }}
+      targets: ${{ needs.prepare.outputs.targets }}
       registration: ${{ needs.prepare.outputs.registration }}
       build_name: ${{ needs.prepare.outputs.version }}
       # Sparkle needs a monotonically increasing CFBundleVersion.
@@ -190,7 +208,7 @@ jobs:
       internal_build: ${{ needs.prepare.outputs.internal_build }}
       upload_url: ${{ needs.prepare.outputs.upload_url }}
     secrets:
-      SHOREBIRD_TOKEN: ${{ needs.prepare.outputs.shorebird == 'release' && secrets.SHOREBIRD_TOKEN || '' }}
+      SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
       FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
       BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
       MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
@@ -210,13 +228,14 @@ jobs:
     with: &windows-inputs
       bundle: ${{ needs.prepare.outputs.windows }}
       shorebird: ${{ needs.prepare.outputs.shorebird }}
+      targets: ${{ needs.prepare.outputs.targets }}
       registration: ${{ needs.prepare.outputs.registration }}
       build_name: ${{ needs.prepare.outputs.version }}
       build_number: '3'
       internal_build: ${{ needs.prepare.outputs.internal_build }}
       upload_url: ${{ needs.prepare.outputs.upload_url }}
     secrets: &desktop-package-secrets
-      SHOREBIRD_TOKEN: ${{ needs.prepare.outputs.shorebird == 'release' && secrets.SHOREBIRD_TOKEN || '' }}
+      SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
       FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
       BUILDER_CLIENT_DEFINES_JSON: ${{ secrets.BUILDER_CLIENT_DEFINES_JSON }}
 
@@ -229,6 +248,7 @@ jobs:
     with: &linux-inputs
       bundle: ${{ needs.prepare.outputs.linux }}
       shorebird: ${{ needs.prepare.outputs.shorebird }}
+      targets: ${{ needs.prepare.outputs.targets }}
       registration: ${{ needs.prepare.outputs.registration }}
       build_name: ${{ needs.prepare.outputs.version }}
       build_number: '4'
@@ -281,7 +301,6 @@ jobs:
     needs: [prepare, build-android, build-ios, build-macos, build-windows, build-linux]
     if: >-
       !cancelled() && needs.prepare.result == 'success' &&
-      (needs.prepare.outputs.shorebird == '' || github.run_attempt == 1) &&
       needs.prepare.outputs.upload_url != '' &&
       !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
       (needs.prepare.outputs.android == '' || needs.build-android.result == 'success') &&
@@ -308,10 +327,7 @@ jobs:
           BUILD_VERSION: ${{ needs.prepare.outputs.version }}
           BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
           INTERNAL_BUILD: ${{ needs.prepare.outputs.internal_build }}
-          TARGETS: >-
-            ${{ needs.prepare.outputs.android && 'android' || '' }} ${{ needs.prepare.outputs.ios && 'ios' || '' }}
-            ${{ needs.prepare.outputs.macos && 'macos' || '' }} ${{ needs.prepare.outputs.windows && 'windows' || '' }}
-            ${{ needs.prepare.outputs.linux && 'linux' || '' }}
+          TARGETS: ${{ needs.prepare.outputs.targets }}
           ANDROID: ${{ needs.build-android.outputs.registration }}
           IOS: ${{ needs.build-ios.outputs.registration }}
           MACOS: ${{ needs.build-macos.outputs.registration }}
@@ -325,12 +341,21 @@ jobs:
           name: shorebird-registration
           path: registration.json
           if-no-files-found: error
+          # This job can be repeated. It registers nothing with Shorebird.
+          overwrite: true
           retention-days: 90
       - name: Publish after all selected jobs succeed
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
-        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE: ${{ needs.prepare.outputs.source }}
+          SHOREBIRD: ${{ needs.prepare.outputs.shorebird }}
+        run: |
+          notes=()
+          # Replace the warning in a Shorebird draft.
+          [[ "$SHOREBIRD" != release ]] || notes=(--notes "Release $VERSION built from $SOURCE.")
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false "${notes[@]}"
       - uses: 8398a7/action-slack@v3
         continue-on-error: true
         with:

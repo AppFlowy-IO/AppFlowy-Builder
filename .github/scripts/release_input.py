@@ -16,7 +16,8 @@ APP = "frontend/appflowy_flutter/"
 PLUGIN = "packages/super_native_extensions/"
 JNI = "android/app/src/main/jniLibs/arm64-v8a/"
 AAR = "android/app/libs/rustls-platform-verifier.aar"
-AAR_DIGEST = "667292cadd8fa589229dd0f716541236a761f29b774930868d218175633830fd"
+# Keep the digest of every Android release that may still receive a patch.
+AAR_DIGESTS = {"667292cadd8fa589229dd0f716541236a761f29b774930868d218175633830fd"}
 LINUX = ("linux/flutter/dart_ffi/libdart_ffi.so", PLUGIN + "linux/libsuper_native_extensions.so")
 LIBRARIES = {
     "linux-x86_64": LINUX, "linux-arm64": LINUX,
@@ -78,7 +79,7 @@ def validate(root, expected):
     for name in LIBRARIES[target]:
         with (app / name).open("rb") as stream:
             if name == AAR:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != AAR_DIGEST:
+                if hashlib.file_digest(stream, "sha256").hexdigest() not in AAR_DIGESTS:
                     raise ValueError("Unexpected Android verifier")
                 continue
             header = stream.read(64)

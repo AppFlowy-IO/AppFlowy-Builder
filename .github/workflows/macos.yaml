@@ -37,6 +37,11 @@ on:
         required: false
         default: ''
         type: string
+      targets:
+        description: Every platform in this release, separated by spaces
+        required: false
+        default: ''
+        type: string
       upload_url:
         description: "Upload URL for release assets"
         required: false
@@ -68,7 +73,11 @@ jobs:
     outputs:
       registration: ${{ steps.register.outputs.registration }}
     name: macos-universal
-    runs-on: macos-latest
+    runs-on: ${{ inputs.shorebird != '' && 'macos-26' || 'macos-latest' }}
+    # This includes up to 150 minutes of waiting for the other platforms.
+    timeout-minutes: 240
+    # An empty name means no environment, so ordinary builds use none.
+    environment: ${{ inputs.shorebird != '' && 'shorebird-release' || '' }}
 
     if: ${{ inputs.arch == 'All' || inputs.arch == 'universal' }}
 
@@ -77,6 +86,7 @@ jobs:
       SHOREBIRD_MODE: ${{ inputs.shorebird }}
       SHOREBIRD_APP_ID: ${{ vars.SHOREBIRD_APP_ID }}
       SHOREBIRD_INTERNAL_APP_ID: ${{ vars.SHOREBIRD_INTERNAL_APP_ID }}
+      SHOREBIRD_MIN_LINK_PERCENTAGE: ${{ vars.SHOREBIRD_MIN_LINK_PERCENTAGE }}
       INTERNAL_BUILD: ${{ inputs.internal_build }}
       RELEASE_BUNDLE: ${{ inputs.bundle }}
       PACKAGE_APP: ${{ inputs.shorebird == '' || inputs.shorebird == 'release' }}
@@ -117,9 +127,17 @@ jobs:
         working-directory: frontend/appflowy_flutter
         run: python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird.py" macos prepare
 
+      # Another Xcode changes the native files, and Shorebird then refuses the
+      # patch. Keep releases and their patches on one version.
+      - name: Select the Xcode version for Shorebird builds
+        if: env.SHOREBIRD_MODE != ''
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
+        with:
+          xcode-version: '26.6'
+
       - name: Install Shorebird and its pinned Flutter SDK
         if: env.SHOREBIRD_MODE != ''
-        uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867
+        uses: shorebirdtech/setup-shorebird@2735756df02d15fa193960618e941c3d2f22d867 # v1.5.0
         with:
           shorebird-version: '1.6.162'
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -127,7 +145,7 @@ jobs:
 
       - name: Install Flutter
         if: env.SHOREBIRD_MODE == ''
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -253,6 +271,14 @@ jobs:
               # Grant the extra memory entitlement to the main executable only.
               /usr/bin/codesign --force --options runtime --timestamp \
                 --entitlements "$MACOS_ENTITLEMENTS_PATH" --sign "$CODESIGN_ID" "$app"
+              # Intel Macs could never run a patch of this release without it.
+              if ! /usr/bin/codesign -d --entitlements - --xml "$app" | python -I -c '
+          import plistlib, sys
+          signed = plistlib.loads(sys.stdin.buffer.read())
+          sys.exit(signed.get("com.apple.security.cs.allow-unsigned-executable-memory") is not True)'; then
+                echo "::error::The signed app lacks the entitlement that Shorebird patches need on Intel Macs"
+                exit 1
+              fi
             fi
             /usr/bin/codesign --verify --strict --deep -v "$app"
           done
@@ -345,17 +371,9 @@ jobs:
             (cd "$arch" && zip --symlinks -qr "../$MACOS_ASSET_PREFIX-$arch.zip" AppFlowy.app)
           done
 
-      - name: Publish the verified Shorebird baseline
-        id: register
-        if: env.SHOREBIRD_MODE == 'release'
-        working-directory: frontend/appflowy_flutter
-        env:
-          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
-        run: python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird.py" macos
-
       - name: Upload Universal ZIP artifact
         if: env.PACKAGE_APP == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ env.MACOS_ASSET_PREFIX }}-universal.zip
           path: ${{ env.MACOS_APP_RELEASE_PATH }}/${{ env.MACOS_ASSET_PREFIX }}-universal.zip
@@ -363,7 +381,7 @@ jobs:
 
       - name: Upload Universal DMG artifact
         if: env.PACKAGE_APP == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ env.MACOS_ASSET_PREFIX }}-universal.dmg
           path: ${{ env.MACOS_APP_RELEASE_PATH }}/${{ env.MACOS_ASSET_PREFIX }}-universal.dmg
@@ -371,7 +389,7 @@ jobs:
 
       - name: Upload ARM64 ZIP artifact
         if: env.PACKAGE_APP == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ env.MACOS_ASSET_PREFIX }}-arm64.zip
           path: ${{ env.MACOS_APP_RELEASE_PATH }}/${{ env.MACOS_ASSET_PREFIX }}-arm64.zip
@@ -379,7 +397,7 @@ jobs:
 
       - name: Upload ARM64 DMG artifact
         if: env.PACKAGE_APP == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ env.MACOS_ASSET_PREFIX }}-arm64.dmg
           path: ${{ env.MACOS_APP_RELEASE_PATH }}/${{ env.MACOS_ASSET_PREFIX }}-arm64.dmg
@@ -387,7 +405,7 @@ jobs:
 
       - name: Upload x86_64 ZIP artifact
         if: env.PACKAGE_APP == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ env.MACOS_ASSET_PREFIX }}-x86_64.zip
           path: ${{ env.MACOS_APP_RELEASE_PATH }}/${{ env.MACOS_ASSET_PREFIX }}-x86_64.zip
@@ -395,7 +413,7 @@ jobs:
 
       - name: Upload x86_64 DMG artifact
         if: env.PACKAGE_APP == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ env.MACOS_ASSET_PREFIX }}-x86_64.dmg
           path: ${{ env.MACOS_APP_RELEASE_PATH }}/${{ env.MACOS_ASSET_PREFIX }}-x86_64.dmg
@@ -423,3 +441,26 @@ jobs:
                 --fail-with-body
             done
           done
+
+      # Shorebird accepts each version once per platform, and a hotfix cannot
+      # repair native code. Nothing before this step has started the app.
+      - name: Check that the app starts and stays open
+        if: env.SHOREBIRD_MODE == 'release'
+        run: python -I -B .github/scripts/start_check.py "$MACOS_APP_RELEASE_PATH/universal/AppFlowy.app/Contents/MacOS/AppFlowy"
+
+      # Shorebird accepts each version once per platform. Register only after
+      # every selected platform has passed its build, checks and uploads.
+      - name: Wait for every selected platform
+        if: env.SHOREBIRD_MODE == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGETS: ${{ inputs.targets }}
+        run: python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird_wait.py"
+
+      - name: Publish the verified Shorebird baseline
+        id: register
+        if: env.SHOREBIRD_MODE == 'release'
+        working-directory: frontend/appflowy_flutter
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+        run: python -I -B "$GITHUB_WORKSPACE/.github/scripts/shorebird.py" macos
